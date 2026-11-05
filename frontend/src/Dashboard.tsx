@@ -73,13 +73,12 @@ export default function Dashboard({ username, onLogout }: { username: string; on
     refresh();
   }, [refresh]);
 
-  // Poll while anything is still in flight.
-  const active = jobs.some((j) => j.status === "pending" || j.status === "processing");
   useEffect(() => {
-    if (!active) return;
-    const id = setInterval(refresh, 4000);
-    return () => clearInterval(id);
-  }, [active, refresh]);
+    const socket = api.subscribeToTasks((tasks) => {
+      setJobs((tasks as Job[]).sort((a, b) => b.created_at.localeCompare(a.created_at)));
+    });
+    return () => socket.close();
+  }, []);
 
   const ext = file ? extension(file.name) : "";
   const outputFormats = (VIDEO_FORMATS.includes(ext) ? VIDEO_FORMATS : IMAGE_FORMATS).filter((f) => f !== ext);

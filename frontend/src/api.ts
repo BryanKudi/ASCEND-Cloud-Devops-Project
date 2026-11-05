@@ -9,6 +9,7 @@
 import type { paths } from "./api-types";
 
 const API_BASE = import.meta.env.VITE_API_BASE ?? "http://localhost:8000";
+const WS_BASE = API_BASE.replace(/^http/, "ws");
 
 // Request bodies pulled straight from the generated schema, so the
 // transcode/trim/extract_audio discriminated union is always in sync.
@@ -100,4 +101,16 @@ export const api = {
   register: (creds: RegisterBody) =>
     request("/auth/register", { method: "POST", body: JSON.stringify(creds) }),
   logout: () => request("/auth/logout", { method: "POST" }),
+
+  subscribeToTasks: (onTasks: (tasks: unknown[]) => void) => {
+    const token = localStorage.getItem("token");
+    const socket = new WebSocket(
+      `${WS_BASE}/ws/tasks?token=${encodeURIComponent(token ?? "")}`,
+    );
+    socket.onmessage = (event) => {
+      const message = JSON.parse(event.data) as { type?: string; tasks?: unknown[] };
+      if (message.type === "tasks" && message.tasks) onTasks(message.tasks);
+    };
+    return socket;
+  },
 };
