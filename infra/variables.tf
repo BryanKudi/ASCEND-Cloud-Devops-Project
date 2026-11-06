@@ -43,7 +43,7 @@ variable "db_service_key" {
 
 # --- EC2 worker -----------------------------------------------------------
 variable "instance_type" {
-  description = "EC2 instance type for the worker. t3.micro is free-tier eligible."
+  description = "EC2 instance type for the lightweight worker. Deblur runs on Lambda."
   type        = string
   default     = "t3.micro"
 }
@@ -66,3 +66,11 @@ variable "worker_branch" {
   type        = string
   default     = "main"
 }
+
+variable "deblur_image_tag" {
+  description = "Tag of the deblur Lambda container image in ECR."
+  type        = string
+  default     = "latest"
+}
+
+

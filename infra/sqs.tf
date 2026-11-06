@@ -17,3 +17,22 @@ resource "aws_sqs_queue" "jobs" {
     maxReceiveCount     = var.max_receive_count
   })
 }
+
+# Deblur has a separate consumer (Lambda) with a different memory profile.
+# Keeping it off the EC2 queue prevents the small worker from claiming a
+# deblur message before Lambda can process it.
+resource "aws_sqs_queue" "deblur_dlq" {
+  name                      = "${var.project_name}-deblur-dlq"
+  message_retention_seconds = 1209600
+}
+
+resource "aws_sqs_queue" "deblur" {
+  name                       = "${var.project_name}-deblur"
+  visibility_timeout_seconds = 1800
+  message_retention_seconds  = 345600
+
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.deblur_dlq.arn
+    maxReceiveCount     = 3
+  })
+}

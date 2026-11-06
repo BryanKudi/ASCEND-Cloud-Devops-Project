@@ -68,6 +68,10 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/ascend/backend
 EnvironmentFile=/etc/ascend/worker.env
+# Keep image inference bounded on small worker instances.  This also makes a
+# change to the bootstrap template when the worker runtime is updated, causing
+# Terraform's user_data_replace_on_change to deploy the new worker code.
+Environment=MAX_DEBLUR_DIMENSION=2048
 ExecStart=/usr/bin/python3.12 worker.py
 Restart=always
 RestartSec=5

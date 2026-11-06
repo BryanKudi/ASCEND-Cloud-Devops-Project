@@ -19,7 +19,7 @@ data "aws_iam_policy_document" "jobs_access" {
   }
 
   statement {
-    sid = "FileStorageAccess"
+    sid    = "FileStorageAccess"
     effect = "Allow"
     actions = [
       "s3:PutObject",

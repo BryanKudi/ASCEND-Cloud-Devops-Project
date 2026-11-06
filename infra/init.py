@@ -514,6 +514,7 @@ def populate_env() -> None:
     # From terraform outputs (authoritative).
     reconcile_env_key("SQS_QUEUE_URL", "tf", terraform_output("queue_url"))
     reconcile_env_key("SQS_DLQ_URL", "tf", terraform_output("dlq_url"))
+    reconcile_env_key("DEBLUR_QUEUE_URL", "tf", terraform_output("deblur_queue_url"))
     reconcile_env_key("S3_BUCKET_NAME", "tf", terraform_output("bucket_name"))
     reconcile_env_key("AWS_REGION", "tf", terraform_output("aws_region"))
     reconcile_env_key("AWS_ACCESS_KEY_ID", "tf", terraform_output("app_access_key_id"))

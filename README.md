@@ -51,7 +51,7 @@ npm install
 npm run dev                    # http://localhost:5173
 ```
 
-Open http://localhost:5173, create an account, and submit a job. The frontend calls the API at `http://localhost:8000` by default; set `VITE_API_BASE` to point it elsewhere. The API only accepts browser requests from `http://localhost:5173` (CORS in `backend/main.py`).
+Open http://localhost:5173, create an account, and submit a job. FastAPI runs locally and uses AWS S3/SQS plus Supabase; the EC2 instance is only an SQS worker. The dashboard receives task snapshots over `/ws/tasks`. The EC2 security group has no inbound rules, so it is not an API host and is not reachable from the public internet.
 
 After changing backend request models, regenerate the frontend's API types with `npm run gen:api` (the API must be running).
 

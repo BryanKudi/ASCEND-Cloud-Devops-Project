@@ -9,10 +9,15 @@ output "dlq_url" {
   value       = aws_sqs_queue.jobs_dlq.url
 }
 
+output "deblur_queue_url" {
+  description = "URL of the Lambda deblur queue."
+  value       = aws_sqs_queue.deblur.url
+}
+
 # S3_BUCKET_NAME in env
 output "bucket_name" {
   description = "Name of the S3 file storage bucket"
-  value = aws_s3_bucket.file_storage.bucket
+  value       = aws_s3_bucket.file_storage.bucket
 }
 
 output "aws_region" {
@@ -46,3 +51,4 @@ output "worker_public_ip" {
   description = "Public IP of the worker (for debugging; access is normally via SSM)."
   value       = aws_instance.worker.public_ip
 }
+

@@ -67,7 +67,8 @@ resource "aws_iam_instance_profile" "worker" {
 
 # --- Network ---------------------------------------------------------------
 # No inbound rules: all access is via Session Manager over the instance's
-# outbound HTTPS. Egress is open so the worker can reach SQS, SSM, and Supabase.
+# outbound HTTPS. Egress is open so the worker and API can reach AWS services,
+# Supabase, and required package/model sources.
 resource "aws_security_group" "worker" {
   name        = "${var.project_name}-worker"
   description = "Egress-only SG for the ${var.project_name} worker (managed via SSM)."
@@ -91,7 +92,7 @@ resource "aws_instance" "worker" {
   vpc_security_group_ids = [aws_security_group.worker.id]
 
   # Python deps (opencv, numpy, ...), ffmpeg, the deblur model, and per-job
-  # temp files all land on the root disk. 30 GB is the free-tier ceiling.
+  # temp files all land on the root disk.
   root_block_device {
     volume_size = 20
     volume_type = "gp3"
@@ -104,9 +105,9 @@ resource "aws_instance" "worker" {
     repo_branch = var.worker_branch
   })
 
-  # Re-run user_data if the template changes (otherwise it only runs at first
-  # boot). Cheap for a single dev worker; drop this for a long-lived fleet.
-  user_data_replace_on_change = true
+  # Runtime deployments are performed through the API/SSM deploy flow; changing
+  # this template must not replace a live worker and lose its EBS root disk.
+  user_data_replace_on_change = false
 
   tags = { Name = "${var.project_name}-worker" }
 }

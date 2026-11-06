@@ -32,12 +32,27 @@ s3 = S3Client()
 _HEIGHT = {"720p": 720, "1080p": 1080, "4k": 2160}
 
 
-deblur_model_path = hf_hub_download(
-    repo_id="opencv/deblurring_nafnet",
-    filename="deblurring_nafnet_2025may.onnx",
-)
+# The EC2 worker is intentionally small.  Do not download/load the deblur model
+# until a deblur job arrives: loading it at import time consumes a substantial
+# part of the worker's RAM even for ffmpeg-only jobs.
+deblur_net = None
+MAX_DEBLUR_DIMENSION = int(os.getenv("MAX_DEBLUR_DIMENSION", "2048"))
 
-deblur_net = cv2.dnn.readNet(deblur_model_path)
+# OpenCV may otherwise create a thread per CPU core and briefly multiply the
+# memory required by a model inference.  This worker processes one job at a
+# time, so extra OpenCV threads do not improve throughput.
+cv2.setNumThreads(1)
+
+
+def get_deblur_net():
+    global deblur_net
+    if deblur_net is None:
+        deblur_model_path = hf_hub_download(
+            repo_id="opencv/deblurring_nafnet",
+            filename="deblurring_nafnet_2025may.onnx",
+        )
+        deblur_net = cv2.dnn.readNet(deblur_model_path)
+    return deblur_net
 # mkstemp instead of NamedTemporaryFile for src/dst: ffmpeg needs to open
 # these paths itself (as the input and as the output), and on Windows a
 # NamedTemporaryFile's own handle stays open/locked for the whole `with`
@@ -124,7 +139,10 @@ def run_ffmpeg(args: list[str]) -> None:
     Raises CalledProcessError (with ffmpeg's stderr) on a non-zero exit so the
     run loop marks the job failed.
     """
-    cmd = ["ffmpeg", "-y", "-nostats", "-loglevel", "error", "-progress", "pipe:1", *args]
+    cmd = [
+        "ffmpeg", "-y", "-nostats", "-loglevel", "error", "-progress", "pipe:1",
+        "-threads", "1", *args,
+    ]
     with tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True)
         last_position = None
@@ -186,6 +204,15 @@ def process_image_deblur(job: DeblurJob, user_id: str) -> str:
         if image is None:
             raise RuntimeError("Failed to read uploaded image.")
         h, w = image.shape[:2]
+        largest_dimension = max(h, w)
+        if largest_dimension > MAX_DEBLUR_DIMENSION:
+            scale = MAX_DEBLUR_DIMENSION / largest_dimension
+            image = cv2.resize(
+                image,
+                (max(1, round(w * scale)), max(1, round(h * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+            h, w = image.shape[:2]
         blob = cv2.dnn.blobFromImage(
             image,
             scalefactor=1 / 255.0,
@@ -195,8 +222,9 @@ def process_image_deblur(job: DeblurJob, user_id: str) -> str:
             crop=False,
         )
         beat(grace=DEBLUR_GRACE_SECONDS)
-        deblur_net.setInput(blob)
-        output = deblur_net.forward()
+        net = get_deblur_net()
+        net.setInput(blob)
+        output = net.forward()
         output = output.squeeze(0)
         output = np.transpose(output, (1, 2, 0))
         output = np.clip(output, 0, 1)

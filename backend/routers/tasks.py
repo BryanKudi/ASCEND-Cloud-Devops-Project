@@ -1,20 +1,87 @@
+import os
+import asyncio
+import json
+import logging
+
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File
+from fastapi import WebSocket, WebSocketDisconnect
+from jose import JWTError, jwt
 from pydantic import BaseModel
 from db.client import database
 from jobs import JobRequest  # <-- the canonical type
 from job_queue import JobQueue
-from routers.auth import get_current_user, User
+from routers.auth import get_current_user, User, SECRET_KEY, ALGORITHM
 from s3_client import S3Client
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 queue = JobQueue()
+deblur_queue = JobQueue(queue_url=os.getenv("DEBLUR_QUEUE_URL"))
 s3 = S3Client()
 
 # Job types the worker can actually process (see worker.handle). The rest exist
 # in the schema but would only fail in the worker, so reject them up front.
 SUPPORTED_JOB_TYPES = {"trim", "video_quality", "image_resize", "deblur", "format_converter"}
+
+
+@router.websocket("/ws/tasks")
+async def task_updates(websocket: WebSocket):
+    """Push the authenticated user's task state to the browser.
+
+    The worker remains private and continues consuming SQS. This endpoint only
+    observes Supabase job rows and sends a new snapshot when status/output data
+    changes; the browser never talks to SQS or EC2 worker internals.
+    """
+    await websocket.accept()
+    token = websocket.query_params.get("token")
+    if not token:
+        await websocket.close(code=4401)
+        return
+
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id = payload.get("sub")
+        if not user_id or not payload.get("username"):
+            raise JWTError("missing claims")
+    except JWTError:
+        await websocket.close(code=4401)
+        return
+
+    previous = None
+    retry_delay = 2
+    try:
+        while True:
+            try:
+                response = await asyncio.to_thread(
+                    lambda: database.table("jobs")
+                    .select("*")
+                    .eq("user_id", user_id)
+                    .execute()
+                )
+                retry_delay = 2
+            except Exception:
+                # Supabase/HTTPX can occasionally reset a long-lived request.
+                # Keep the browser connection alive and retry instead of
+                # terminating the WebSocket task with an unhandled traceback.
+                logger.warning(
+                    "Temporary task-status read failure; retrying in %ss",
+                    retry_delay,
+                    exc_info=True,
+                )
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, 30)
+                continue
+
+            tasks = response.data
+            snapshot = json.dumps(tasks, sort_keys=True, default=str)
+            if snapshot != previous:
+                await websocket.send_json({"type": "tasks", "tasks": tasks})
+                previous = snapshot
+            await asyncio.sleep(4)
+    except WebSocketDisconnect:
+        return
 
 @router.post("/tasks")
 async def create_task(job: JobRequest, current_user: User = Depends(get_current_user)):
@@ -38,7 +105,13 @@ async def create_task(job: JobRequest, current_user: User = Depends(get_current_
     )
     job_id = response.data[0]["id"]
 
-    queue.send({"job_id": job_id, "user_id": user_id, **job.model_dump()})  # full typed payload + id
+    payload = {"job_id": job_id, "user_id": user_id, **job.model_dump()}
+    # Deblur runs in Lambda because its model can exceed the memory available
+    # on the free-tier EC2 worker. All other jobs stay on the EC2 queue.
+    if job.type == "deblur" and os.getenv("DEBLUR_QUEUE_URL"):
+        deblur_queue.send(payload)
+    else:
+        queue.send(payload)
     return {"message": "Task created successfully", "task_id": job_id}
 
 @router.post("/upload")
