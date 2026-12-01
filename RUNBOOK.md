@@ -162,3 +162,16 @@ aws sqs list-queues --region us-east-2 --query QueueUrls --output text | grep as
 ```
 
 `terraform destroy` also prints `Destroy complete! Resources: N destroyed.`
+
+### Worker retry tracking
+
+For an existing database, stop the old workers and apply
+`backend/db/migrations/001_job_retries.sql` in Supabase before starting the
+updated workers. New databases can use `backend/db/schema.sql` directly.
+The worker reads the queue's redrive policy on startup. Restart workers after
+changing that policy. Temporary processing failures wait 15 seconds before the
+first retry, doubling up to five minutes. The retry time is an estimate.
+Known invalid inputs end immediately. An exhausted transient failure stays
+on SQS for normal dead-letter handling. If the last delivery ends in a process
+crash or a database outage before its status is saved, inspect the dead-letter
+queue and reconcile the job row before replaying it.

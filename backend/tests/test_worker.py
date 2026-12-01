@@ -177,7 +177,7 @@ def test_process_image_deblur_uploads_result(captured, monkeypatch):
             return np.zeros(self.shape, np.float32)
 
     monkeypatch.setattr(worker.s3, "download_stream", lambda key: PngBody())
-    monkeypatch.setattr(worker, "deblur_net", FakeNet())
+    monkeypatch.setattr(worker, "get_deblur_net", lambda: FakeNet())
     job = DeblurJob(type="deblur", file_url="uploads/u1/blurry.png")
     out = worker.process_image_deblur(job, "u1")
 

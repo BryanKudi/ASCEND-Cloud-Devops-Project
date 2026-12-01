@@ -36,7 +36,7 @@ Then run the API and the worker in two terminals (both from `backend/`, venv act
 
 ```bash
 uvicorn main:app --reload      # API on http://localhost:8000
-python worker.py               # first start downloads the deblur model
+python worker.py               # first deblur job downloads the model
 ```
 
 Restart both after editing `.env`. Run the tests with `pytest`.
