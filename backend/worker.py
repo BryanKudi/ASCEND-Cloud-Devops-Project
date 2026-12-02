@@ -1,15 +1,18 @@
 import json
+import math
 import mimetypes
 import os
 import subprocess
 import tempfile
 import threading
 import time
+import zipfile
 from contextvars import ContextVar
+from botocore.exceptions import ClientError
 from job_queue import JobQueue
 from db.client import database
 from jobs import (
-    JobRequest,
+    WorkerJob,
     TranscodeJob,
     TrimJob,
     ExtractAudioJob,
@@ -18,9 +21,11 @@ from jobs import (
     DeblurJob,
     FormatConverterJob,
     TranscribeJob,
-    job_adapter,
+    BundleJob,
+    worker_job_adapter,
+    VIDEO_FORMATS,
 )
-from s3_client import S3Client
+from s3_client import S3Client, original_name
 from typing import assert_never
 import cv2
 import numpy as np
@@ -30,6 +35,13 @@ queue = JobQueue()
 s3 = S3Client()
 
 _HEIGHT = {"720p": 720, "1080p": 1080, "4k": 2160}
+
+# extract_audio: ffmpeg codec args and the content type for each output format.
+_AUDIO = {
+    "mp3": (["-c:a", "libmp3lame", "-q:a", "2"], "audio/mpeg"),
+    "wav": (["-c:a", "pcm_s16le"], "audio/wav"),
+    "aac": (["-c:a", "aac", "-b:a", "192k"], "audio/aac"),
+}
 
 
 # The EC2 worker is intentionally small.  Do not download/load the deblur model
@@ -125,6 +137,86 @@ def beat(grace: float = 0) -> None:
         hb.beat(grace)
 
 
+# --- Percent complete --------------------------------------------------------
+# Written to jobs.progress so the frontend can draw a progress bar. Throttled
+# so a long encode costs ~20 DB writes, not one per ffmpeg progress line.
+PROGRESS_MIN_STEP = 5
+PROGRESS_MIN_INTERVAL_SECONDS = 1.0
+
+
+class Progress:
+    """Writes the current job's percent complete to its DB row, throttled."""
+
+    def __init__(self, job_id: str):
+        self.job_id = job_id
+        self._last_pct = 0
+        self._last_write: float | None = None
+
+    def report(self, pct: float) -> None:
+        # Capped at 99: progress == 100 means "output ready" to the API
+        # (GET /tasks/{id}/result), so only the final done-update may set it.
+        pct = int(max(0, min(99, pct)))
+        now = time.monotonic()
+        if pct - self._last_pct < PROGRESS_MIN_STEP:
+            return
+        if self._last_write is not None and now - self._last_write < PROGRESS_MIN_INTERVAL_SECONDS:
+            return
+        self._last_write = now
+        try:
+            database.table("jobs").update({"progress": pct}).eq("id", self.job_id).execute()
+        except Exception as e:
+            # The bar is cosmetic; never fail a job over it.
+            print(f"failed to update progress for job {self.job_id}: {e}")
+            return
+        self._last_pct = pct
+
+    def __enter__(self):
+        self._token = _progress.set(self)
+        return self
+
+    def __exit__(self, *exc):
+        _progress.reset(self._token)
+
+
+_progress: ContextVar[Progress | None] = ContextVar("progress", default=None)
+
+
+def report_progress(pct: float) -> None:
+    """Report the current job's percent complete (no-op outside a Progress)."""
+    p = _progress.get()
+    if p is not None:
+        p.report(pct)
+
+
+def probe_duration(path: str) -> float | None:
+    """A media file's duration in seconds, or None if ffprobe can't tell.
+
+    Only feeds the progress bar, so any failure just means no percentage.
+    """
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode != 0:
+            return None
+        duration = float(result.stdout.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return duration if math.isfinite(duration) and duration > 0 else None
+
+
 def download(key: str, fd: int) -> None:
     """Stream an S3 object into an open mkstemp fd, beating per chunk."""
     with os.fdopen(fd, "wb") as dst:
@@ -133,8 +225,11 @@ def download(key: str, fd: int) -> None:
             beat()
 
 
-def run_ffmpeg(args: list[str]) -> None:
+def run_ffmpeg(args: list[str], duration: float | None = None) -> None:
     """Run ffmpeg, beating whenever its reported output position advances.
+
+    With `duration` (seconds of output expected), each new position is also
+    reported as a percentage for the progress bar.
 
     Raises CalledProcessError (with ffmpeg's stderr) on a non-zero exit so the
     run loop marks the job failed.
@@ -151,6 +246,9 @@ def run_ffmpeg(args: list[str]) -> None:
             if key == "out_time_us" and value != last_position:
                 last_position = value
                 beat()
+                # ffmpeg prints N/A (or a negative value) before the first frame.
+                if duration is not None and duration > 0 and value.isdigit():
+                    report_progress(int(value) / 1e6 / duration * 100)
         if proc.wait() != 0:
             err.seek(0)
             raise subprocess.CalledProcessError(proc.returncode, cmd, stderr=err.read())
@@ -179,7 +277,8 @@ def process_video_quality(job: VideoQualityJob, user_id: str) -> str:
                 "-c:a",
                 "aac",
                 dst_path,
-            ]
+            ],
+            duration=probe_duration(src_path),
         )
 
         filename = os.path.basename(job.file_url)
@@ -290,13 +389,18 @@ def convert_format(job: FormatConverterJob, user_id: str) -> str:
     try:
         download(job.file_url, src_fd)
 
-        run_ffmpeg(["-i", src_path, dst_path])
+        # Image conversions are a single frame, so there's no progress to show.
+        is_video = job.input_format in VIDEO_FORMATS
+        run_ffmpeg(
+            ["-i", src_path, dst_path],
+            duration=probe_duration(src_path) if is_video else None,
+        )
 
         content_type = mimetypes.guess_type(dst_path)[0] or "application/octet-stream"
-        filename = os.path.basename(job.file_url)
+        stem = os.path.splitext(os.path.basename(job.file_url))[0]
         with open(dst_path, "rb") as out:
             return s3.upload_stream(
-                user_id, filename, out, content_type, prefix="processed"
+                user_id, f"{stem}.{job.output_format}", out, content_type, prefix="processed"
             )
     finally:
         os.remove(src_path)
@@ -313,6 +417,11 @@ def process_trim(job: TrimJob, user_id: str) -> str:
     try:
         download(job.file_url, src_fd)
 
+        # The output only covers the trimmed span (cut short if the video ends
+        # before end_seconds), and ffmpeg reports positions within the output.
+        probed = probe_duration(src_path)
+        end = min(job.end_seconds, probed) if probed else job.end_seconds
+
         run_ffmpeg(
             [
                 "-i",
@@ -324,7 +433,8 @@ def process_trim(job: TrimJob, user_id: str) -> str:
                 "-c",
                 "copy",
                 dst_path,
-            ]
+            ],
+            duration=end - job.start_seconds,
         )
 
         content_type = (
@@ -340,14 +450,97 @@ def process_trim(job: TrimJob, user_id: str) -> str:
         os.remove(dst_path)
 
 
-def handle(job: JobRequest, user_id: str) -> str:
+def process_extract_audio(job: ExtractAudioJob, user_id: str) -> str:
+    codec_args, content_type = _AUDIO[job.format]
+    suffix = os.path.splitext(job.file_url)[1] or ".mp4"
+
+    src_fd, src_path = tempfile.mkstemp(suffix=suffix)
+    dst_fd, dst_path = tempfile.mkstemp(suffix=f".{job.format}")
+    os.close(dst_fd)
+    try:
+        download(job.file_url, src_fd)
+
+        # -vn drops the picture; -map 0:a:0 takes the first audio track, so a
+        # video with no sound fails here instead of producing an empty file.
+        run_ffmpeg(
+            ["-i", src_path, "-vn", "-map", "0:a:0", *codec_args, dst_path],
+            duration=probe_duration(src_path),
+        )
+
+        # Name the output after the new format (clip.mp4 -> clip.mp3): the
+        # frontend picks the preview and the download name by extension.
+        stem = os.path.splitext(os.path.basename(job.file_url))[0]
+        with open(dst_path, "rb") as out:
+            return s3.upload_stream(
+                user_id, f"{stem}.{job.format}", out, content_type, prefix="processed"
+            )
+    finally:
+        os.remove(src_path)
+        os.remove(dst_path)
+
+
+def _unique_name(name: str, used: set[str]) -> str:
+    candidate = name
+    stem, ext = os.path.splitext(name)
+    n = 2
+    while candidate in used:
+        candidate = f"{stem} ({n}){ext}"
+        n += 1
+    used.add(candidate)
+    return candidate
+
+
+def _is_missing(err: ClientError) -> bool:
+    return err.response.get("Error", {}).get("Code") in ("NoSuchKey", "404")
+
+
+def process_bundle(job: BundleJob, user_id: str) -> str:
+    """ZIP the results listed in the job's manifest (see routers/bundles.py)."""
+    manifest = json.loads(s3.download_stream(job.file_url).read())
+    own = f"processed/{user_id}/"
+    keys = [k for k in manifest.get("files", []) if isinstance(k, str) and k.startswith(own)]
+
+    zip_fd, zip_path = tempfile.mkstemp(suffix=".zip")
+    os.close(zip_fd)
+    try:
+        used: set[str] = set()
+        added = 0
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for i, key in enumerate(keys):
+                try:
+                    body = s3.download_stream(key)
+                except ClientError as e:
+                    if not _is_missing(e):
+                        raise
+                    # Deleted after the ZIP was requested; leave it out.
+                    print(f"bundle {job.file_url}: skipping missing {key}")
+                    continue
+                with zf.open(_unique_name(original_name(key), used), "w", force_zip64=True) as dst:
+                    for chunk in body.iter_chunks():
+                        dst.write(chunk)
+                        beat()
+                added += 1
+                report_progress((i + 1) / len(keys) * 100)
+
+        if added == 0:
+            raise ValueError("none of the requested results are available any more")
+
+        with open(zip_path, "rb") as out:
+            return s3.upload_stream(
+                user_id, f"results-{added}-files.zip", out, "application/zip", prefix="bundles"
+            )
+    finally:
+        os.remove(zip_path)
+
+
+def handle(job: WorkerJob, user_id: str) -> str:
     match job:
         case TranscodeJob():
             raise NotImplementedError("transcode")
         case TrimJob():
             return process_trim(job, user_id)
         case ExtractAudioJob():
-            raise NotImplementedError("extract_audio")
+            return process_extract_audio(job, user_id)
         case VideoQualityJob():
             return process_video_quality(job, user_id)
         case ImageResizeJob():
@@ -358,6 +551,8 @@ def handle(job: JobRequest, user_id: str) -> str:
             return convert_format(job, user_id)
         case TranscribeJob():
             raise NotImplementedError("transcribe")
+        case BundleJob():
+            return process_bundle(job, user_id)
         case _:
             assert_never(job)
 
@@ -372,11 +567,12 @@ def run():
             job_id = body["job_id"]
             user_id = body["user_id"]
             try:
-                database.table("jobs").update({"status": "processing"}).eq(
-                    "id", job_id
-                ).execute()
-                job = job_adapter.validate_python(body)
-                with Heartbeat(msg["ReceiptHandle"]):
+                # Reset progress too, so a retried job doesn't start half full.
+                database.table("jobs").update(
+                    {"status": "processing", "progress": 0}
+                ).eq("id", job_id).execute()
+                job = worker_job_adapter.validate_python(body)
+                with Heartbeat(msg["ReceiptHandle"]), Progress(job_id):
                     output_key = handle(job, user_id)
                 database.table("jobs").update(
                     {
