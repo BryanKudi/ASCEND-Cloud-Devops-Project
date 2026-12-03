@@ -7,7 +7,6 @@ from .jobs import (
     FormatConverterJob,
     TranscribeJob,
     JobRequest,
-    DeblurJob,
     BundleJob,
     WorkerJob,
     job_adapter,
@@ -18,7 +17,6 @@ from .jobs import (
 __all__ = [
     "TranscodeJob",
     "TrimJob",
-    "DeblurJob",
     "ExtractAudioJob",
     "JobRequest",
     "job_adapter",

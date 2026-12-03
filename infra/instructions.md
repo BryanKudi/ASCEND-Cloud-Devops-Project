@@ -1,23 +1,22 @@
-Install aws cli
+# Preferred deployment
 
-aws login
+Follow `../RUNBOOK.md` to sign into the intended AWS account and select the
+right Terraform workspace, then run from the repository root:
 
-eval "$(aws configure export-credentials --format env)"
+```bash
+python3 infra/init.py
+```
 
-terraform init
+Before running it, create a Supabase secret API key (`sb_secret_...`) in
+Dashboard > Settings > API Keys. The script asks for `SUPABASE_URL` and
+`SUPABASE_SECRET_KEY`, stores them in SSM for the EC2 worker, and updates
+`backend/.env`. `SECRET_KEY` is a separate random signing secret for this
+application's own login tokens.
 
-terraform plan
+Other commands:
 
-terraform apply
-
-cd infra
-{
-  echo "SQS_QUEUE_URL=$(terraform output -raw queue_url)"
-  echo "SQS_DLQ_URL=$(terraform output -raw dlq_url)"
-  echo "AWS_REGION=$(terraform output -raw aws_region)"
-  echo "AWS_ACCESS_KEY_ID=$(terraform output -raw app_access_key_id)"
-  echo "AWS_SECRET_ACCESS_KEY=$(terraform output -raw app_secret_access_key)"
-  echo "S3_BUCKET_NAME=$(terraform output -raw bucket_name)"
-} >> ../backend/.env
-
-when done, terraform destroy
+```bash
+python3 infra/init.py env                   # refresh backend/.env from Terraform outputs
+python3 infra/init.py destroy               # destroy the selected workspace's resources
+python3 infra/init.py destroy --keep-bucket # preserve the S3 bucket and its contents
+```

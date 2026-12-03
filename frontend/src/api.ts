@@ -1,10 +1,9 @@
 // Thin client for the ASCEND FastAPI backend.
 //
-// Types are NOT hand-written here — they are generated from the backend's
-// OpenAPI schema into ./api-types.ts. Regenerate after backend changes with:
-//   npm run gen:api        (backend must be running on :8000)
-// The Pydantic models (backend/jobs/jobs.py + routers) stay the single
-// source of truth.
+// Existing task and auth request types come from the generated OpenAPI schema
+// in ./api-types.ts. Recipe types below are temporary contracts for the new
+// scaffold; regenerate the schema types with `npm run gen:api` once the backend
+// is running after the recipe API shape settles.
 
 import type { paths } from "./api-types";
 
@@ -30,6 +29,23 @@ export type Bundle = {
 };
 
 export type { CreateTaskBody, LoginBody, RegisterBody, CreateBundleBody };
+
+export type RecipeStep =
+  | { type: "image_resize"; params: { width: number; height: number } }
+  | { type: "trim"; params: { start_seconds: number; end_seconds: number } }
+  | { type: "video_quality"; params: { resolution: "720p" | "1080p" | "4k" } }
+  | { type: "format_converter"; params: { output_format: "mp4" | "mov" | "avi" | "webm" | "jpg" | "png" | "webp" } };
+
+export type Recipe = {
+  id: string;
+  name: string;
+  description: string;
+  steps: RecipeStep[];
+  is_builtin: boolean;
+  created_at?: string | null;
+};
+
+export type RecipeDefinition = Pick<Recipe, "name" | "description" | "steps">;
 
 export class ApiError extends Error {
   status: number;
@@ -99,6 +115,10 @@ export const api = {
   upload,
   createTask: (job: CreateTaskBody) =>
     request("/tasks", { method: "POST", body: JSON.stringify(job) }),
+  createBatch: (name: string, jobs: CreateTaskBody[]) =>
+    request<{ batch_id: string; task_ids: string[]; failed_count: number }>("/task-batches", {
+      method: "POST", body: JSON.stringify({ name, jobs }),
+    }),
   listTasks: () => request("/tasks"),
   getTask: (id: string) => request(`/tasks/${id}`),
   getTaskResult: (id: string) => request(`/tasks/${id}/result`),
@@ -114,6 +134,15 @@ export const api = {
     }),
   getBundle: (id: string) => request<Bundle>(`/bundles/${id}`),
   deleteBundle: (id: string) => request(`/bundles/${id}`, { method: "DELETE" }),
+
+  // Saved recipes. Running one submits ordinary /upload + /tasks requests.
+  listRecipes: () => request<{ recipes: Recipe[] }>("/recipes"),
+  createRecipe: (recipe: RecipeDefinition) =>
+    request<{ recipe: Recipe }>("/recipes", { method: "POST", body: JSON.stringify(recipe) }),
+  updateRecipe: (id: string, recipe: RecipeDefinition) =>
+    request<{ recipe: Recipe }>(`/recipes/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(recipe) }),
+  deleteRecipe: (id: string) =>
+    request<{ message: string }>(`/recipes/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   // Auth.
   login: (creds: LoginBody) =>

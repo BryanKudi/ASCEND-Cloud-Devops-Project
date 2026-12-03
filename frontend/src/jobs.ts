@@ -10,12 +10,39 @@ export type Job = {
   // audio jobs report real values; the worker leaves the rest at 0 until done.
   progress: number | null;
   created_at: string;
+  batch_id?: string | null;
+  batch_name?: string | null;
 };
+
+export type JobGroup = { id: string; name: string; jobs: Job[]; batch: boolean; created_at: string };
+
+export function groupJobs(jobs: Job[]): JobGroup[] {
+  const groups = new Map<string, JobGroup>();
+  for (const job of jobs) {
+    const id = job.batch_id ? `batch:${job.batch_id}` : job.id;
+    const group = groups.get(id);
+    if (group) {
+      group.jobs.push(job);
+      if (job.created_at > group.created_at) group.created_at = job.created_at;
+    } else {
+      groups.set(id, { id, name: job.batch_id ? job.batch_name || "Recipe batch" : basename(job.input_key), jobs: [job], batch: !!job.batch_id, created_at: job.created_at });
+    }
+  }
+  return [...groups.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
+}
+
+export function groupStatus(jobs: Job[]): Job["status"] {
+  if (jobs.every((job) => job.status === "done")) return "done";
+  if (jobs.some((job) => job.status === "processing")) return "processing";
+  if (jobs.some((job) => job.status === "pending")) {
+    return jobs.some((job) => job.status !== "pending") ? "processing" : "pending";
+  }
+  return "failed";
+}
 
 // Only the job types the worker actually implements (see backend/worker.py).
 export const JOB_TYPES = [
   { type: "image_resize", label: "Resize image", description: "Scale an image to an exact size", accept: "image/*" },
-  { type: "deblur", label: "Deblur image", description: "Sharpen a blurry photo", accept: "image/*" },
   { type: "trim", label: "Trim video", description: "Keep only part of a video", accept: "video/*" },
   { type: "video_quality", label: "Change resolution", description: "Re-encode at 720p, 1080p or 4K", accept: "video/*" },
   { type: "extract_audio", label: "Extract audio", description: "Save a video's sound as MP3, WAV or AAC", accept: "video/*" },

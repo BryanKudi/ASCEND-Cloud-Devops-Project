@@ -4,6 +4,7 @@ import {
   convertTargets,
   displayName,
   extension,
+  groupJobs,
   JOB_TYPES,
   LABELS,
   planFiles,
@@ -13,7 +14,10 @@ import {
 } from "./jobs";
 import Sidebar from "./Sidebar";
 import JobDetail from "./JobDetail";
+import BatchDetail from "./BatchDetail";
+import Recipes from "./Recipes";
 import RunSummary, { type Run } from "./RunSummary";
+import { DEMO_MODE } from "./config";
 
 const RESOLUTIONS = ["720p", "1080p", "4k"] as const;
 const AUDIO_FORMATS = ["mp3", "wav", "aac"] as const;
@@ -47,7 +51,8 @@ function saveRun(username: string, run: Run | null) {
 export default function Dashboard({ username, onLogout }: { username: string; onLogout: () => void }) {
   const [jobs, setJobs] = useState<Job[]>([]);
   // Job shown in the main panel; null shows the new-job form.
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(() => new URLSearchParams(window.location.hash.slice(1)).get("job"));
+  const [view, setView] = useState<"jobs" | "recipes">(() => DEMO_MODE ? "recipes" : "jobs");
   // Sidebar visibility on narrow screens (always visible on desktop).
   const [sidebarOpen, setSidebarOpen] = useState(false);
   // Picked files: one file, several files, or every file in a folder.
@@ -99,11 +104,13 @@ export default function Dashboard({ username, onLogout }: { username: string; on
   }, [fail]);
 
   useEffect(() => {
+    if (DEMO_MODE) return;
     // eslint-disable-next-line react-hooks/set-state-in-effect -- fetch-on-mount
     refresh();
   }, [refresh]);
 
   useEffect(() => {
+    if (DEMO_MODE) return;
     const socket = api.subscribeToTasks((tasks) => {
       setJobs((tasks as Job[]).sort((a, b) => b.created_at.localeCompare(a.created_at)));
     });
@@ -133,10 +140,20 @@ export default function Dashboard({ username, onLogout }: { username: string; on
   }, []);
 
   const selectedJob = jobs.find((j) => j.id === selectedId);
+  const selectedBatch = groupJobs(jobs).find((group) => group.batch && group.id === selectedId);
   const jobType = JOB_TYPES.find((j) => j.type === type)!;
 
   function select(id: string | null) {
+    setView("jobs");
     setSelectedId(id);
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${id ? `#job=${encodeURIComponent(id)}` : ""}`);
+    setSidebarOpen(false);
+  }
+
+  function openRecipes() {
+    setView("recipes");
+    setSelectedId(null);
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
     setSidebarOpen(false);
   }
 
@@ -170,8 +187,6 @@ export default function Dashboard({ username, onLogout }: { username: string; on
     switch (type) {
       case "image_resize":
         return { type, file_url, width: Number(params.width), height: Number(params.height) };
-      case "deblur":
-        return { type, file_url };
       case "trim":
         return { type, file_url, start_seconds: Number(params.start), end_seconds: Number(params.end) };
       case "video_quality":
@@ -299,13 +314,16 @@ export default function Dashboard({ username, onLogout }: { username: string; on
       <Sidebar
         username={username}
         jobs={jobs}
-        selectedId={selectedJob ? selectedId : null}
+        selectedId={selectedJob || selectedBatch ? selectedId : null}
+        view={view}
+        demoMode={DEMO_MODE}
         open={sidebarOpen}
         onSelect={select}
+        onOpenRecipes={openRecipes}
         onRefresh={refresh}
         onLogout={onLogout}
       />
-      {sidebarOpen && <div className="scrim" onClick={() => setSidebarOpen(false)} />}
+      {sidebarOpen && <button className="scrim" aria-label="Close menu" onClick={() => setSidebarOpen(false)} />}
 
       <main className="main">
         <header className="mobile-bar">
@@ -315,15 +333,18 @@ export default function Dashboard({ username, onLogout }: { username: string; on
           <span className="logo">ASCEND</span>
         </header>
 
-        {selectedJob ? (
+        {view === "recipes" ? (
+          <Recipes onLogout={onLogout} onBatchSubmitted={async (id) => { await refresh(); select(`batch:${id}`); }} />
+        ) : selectedBatch ? (
+          <BatchDetail key={selectedBatch.id} group={selectedBatch} />
+        ) : selectedJob ? (
           <JobDetail key={selectedJob.id} job={selectedJob} onDelete={handleDelete} />
         ) : (
           <>
-            <div>
+            <div className="page-heading">
+              <span className="eyebrow">Workspace / Jobs</span>
               <h1 className="page-title">New job</h1>
-              <p className="muted">
-                Pick what to do, add a file or folder and press Run. Your uploads appear on the left.
-              </p>
+              <p className="muted">Choose an operation. Add your file. We’ll take it from there.</p>
             </div>
 
             {lastRun && (
@@ -339,13 +360,14 @@ export default function Dashboard({ username, onLogout }: { username: string; on
 
             <form className="card submit" onSubmit={handleSubmit}>
               <div className="field">
-                <span className="field-label">1. What do you want to do?</span>
+                <span className="field-label">01 / Select an operation</span>
                 <div className="type-grid">
                   {JOB_TYPES.map((j) => (
                     <button
                       key={j.type}
                       type="button"
                       className={`type-option${type === j.type ? " active" : ""}`}
+                      aria-pressed={type === j.type}
                       onClick={() => setType(j.type)}
                     >
                       <span className="type-name">{j.label}</span>
@@ -399,70 +421,68 @@ export default function Dashboard({ username, onLogout }: { username: string; on
                 )}
               </div>
 
-              {type !== "deblur" && (
-                <div className="field">
-                  <span className="field-label">3. Options</span>
-                  <div className="row">
-                    {type === "image_resize" && (
-                      <>
-                        <label className="inline">
-                          Width <input className="num" type="number" min={1} value={params.width} onChange={set("width")} />
-                        </label>
-                        <label className="inline">
-                          Height <input className="num" type="number" min={1} value={params.height} onChange={set("height")} />
-                        </label>
-                        <span className="muted">px</span>
-                      </>
-                    )}
-                    {type === "trim" && (
-                      <>
-                        <label className="inline">
-                          Start <input className="num" type="number" min={0} step="any" value={params.start} onChange={set("start")} />
-                        </label>
-                        <label className="inline">
-                          End <input className="num" type="number" min={0} step="any" value={params.end} onChange={set("end")} />
-                        </label>
-                        <span className="muted">seconds</span>
-                      </>
-                    )}
-                    {type === "video_quality" && (
+              <div className="field">
+                <span className="field-label">03 / Processing options</span>
+                <div className="row">
+                  {type === "image_resize" && (
+                    <>
                       <label className="inline">
-                        Resolution
-                        <select value={params.resolution} onChange={set("resolution")}>
-                          {RESOLUTIONS.map((r) => (
-                            <option key={r}>{r}</option>
-                          ))}
-                        </select>
+                        Width <input className="num" type="number" min={1} value={params.width} onChange={set("width")} />
                       </label>
-                    )}
-                    {type === "extract_audio" && (
                       <label className="inline">
-                        Format
-                        <select value={params.audio} onChange={set("audio")}>
-                          {AUDIO_FORMATS.map((f) => (
+                        Height <input className="num" type="number" min={1} value={params.height} onChange={set("height")} />
+                      </label>
+                      <span className="muted">px</span>
+                    </>
+                  )}
+                  {type === "trim" && (
+                    <>
+                      <label className="inline">
+                        Start <input className="num" type="number" min={0} step="any" value={params.start} onChange={set("start")} />
+                      </label>
+                      <label className="inline">
+                        End <input className="num" type="number" min={0} step="any" value={params.end} onChange={set("end")} />
+                      </label>
+                      <span className="muted">seconds</span>
+                    </>
+                  )}
+                  {type === "video_quality" && (
+                    <label className="inline">
+                      Resolution
+                      <select value={params.resolution} onChange={set("resolution")}>
+                        {RESOLUTIONS.map((r) => (
+                          <option key={r}>{r}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {type === "extract_audio" && (
+                    <label className="inline">
+                      Format
+                      <select value={params.audio} onChange={set("audio")}>
+                        {AUDIO_FORMATS.map((f) => (
+                          <option key={f}>{f}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {type === "format_converter" &&
+                    (outputFormats.length > 0 ? (
+                      <label className="inline">
+                        {files.length === 1 ? `.${extension(files[0].name)} to` : "Convert to"}
+                        <select value={output} onChange={set("output")}>
+                          {outputFormats.map((f) => (
                             <option key={f}>{f}</option>
                           ))}
                         </select>
                       </label>
-                    )}
-                    {type === "format_converter" &&
-                      (outputFormats.length > 0 ? (
-                        <label className="inline">
-                          {files.length === 1 ? `.${extension(files[0].name)} to` : "Convert to"}
-                          <select value={output} onChange={set("output")}>
-                            {outputFormats.map((f) => (
-                              <option key={f}>{f}</option>
-                            ))}
-                          </select>
-                        </label>
-                      ) : (
-                        <span className="muted">
-                          {files.length === 0 ? "Choose a file first to pick the output format." : "No convertible files chosen."}
-                        </span>
-                      ))}
-                  </div>
+                    ) : (
+                      <span className="muted">
+                        {files.length === 0 ? "Choose a file first to pick the output format." : "No convertible files chosen."}
+                      </span>
+                    ))}
                 </div>
-              )}
+              </div>
 
               <div className="form-foot">
                 {invalid && <span className="hint muted">{invalid}</span>}

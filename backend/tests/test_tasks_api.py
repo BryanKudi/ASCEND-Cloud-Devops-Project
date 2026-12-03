@@ -26,6 +26,11 @@ class FakeTable:
         self.selecting = False
         self.deleting = False
         self._excluded = []
+        self.updates = []
+
+    def update(self, values):
+        self.updates.append(values)
+        return self
 
     def insert(self, row):
         self.inserted = row
@@ -266,3 +271,74 @@ def test_upload_returns_key(monkeypatch):
 def test_health_endpoint():
     c = TestClient(main.app)
     assert c.get("/").json() == {"status": "backend running"}
+
+
+def batch_payload():
+    return {"name": "Photo pack", "jobs": [
+        {"type": "image_resize", "file_url": "uploads/u1/a.png", "width": 500, "height": 500},
+        {"type": "image_resize", "file_url": "uploads/u1/b.png", "width": 500, "height": 500},
+        {"type": "format_converter", "file_url": "uploads/u1/a.png", "input_format": "png", "output_format": "webp"},
+    ]}
+
+
+def test_batch_saves_membership_and_preserves_worker_payload(client, fake_db, fake_queue):
+    response = client.post("/task-batches", json=batch_payload())
+    assert response.status_code == 200
+    result = response.json()
+    rows = fake_db.jobs.inserted
+    assert len(rows) == len(fake_queue.messages) == 3
+    assert {row["batch_id"] for row in rows} == {result["batch_id"]}
+    assert {row["batch_name"] for row in rows} == {"Photo pack"}
+    assert {row["user_id"] for row in rows} == {"u1"}
+    assert [row["id"] for row in rows] == result["task_ids"]
+    assert len(set(result["task_ids"])) == 3
+    assert fake_queue.messages[0]["width"] == 500
+    assert fake_queue.messages[2]["output_format"] == "webp"
+    assert all("batch_id" not in message for message in fake_queue.messages)
+
+
+def test_batch_checks_every_owner_before_any_write(client, fake_db, fake_queue):
+    payload = batch_payload()
+    payload["jobs"][-1]["file_url"] = "uploads/u2/private.png"
+    assert client.post("/task-batches", json=payload).status_code == 403
+    assert fake_db.jobs.inserted is None
+    assert fake_queue.messages == []
+
+
+@pytest.mark.parametrize("jobs", [[], [batch_payload()["jobs"][0]] * 161])
+def test_batch_size_bounds(client, fake_db, jobs):
+    assert client.post("/task-batches", json={"name": "Photos", "jobs": jobs}).status_code == 422
+    assert fake_db.jobs.inserted is None
+
+
+def test_batch_rejects_unsupported_operation_before_enqueue(client, fake_db, fake_queue):
+    payload = batch_payload()
+    payload["jobs"].append({"type": "transcribe", "file_url": "uploads/u1/a.mp4", "language": "en"})
+    assert client.post("/task-batches", json=payload).status_code == 400
+    assert fake_db.jobs.inserted is None
+    assert fake_queue.messages == []
+
+
+def test_batch_queue_failure_keeps_all_members_and_marks_failed(client, fake_db, fake_queue, monkeypatch):
+    send = fake_queue.send
+    calls = 0
+
+    def flaky_send(body):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("Queue unavailable")
+        send(body)
+
+    monkeypatch.setattr(fake_queue, "send", flaky_send)
+    response = client.post("/task-batches", json=batch_payload())
+    assert response.status_code == 200
+    assert response.json()["failed_count"] == 1
+    assert len(fake_db.jobs.inserted) == 3
+    assert len(fake_queue.messages) == 2
+    assert fake_db.jobs.updates == [{"status": "failed"}]
+
+
+def test_batch_requires_auth():
+    main.app.dependency_overrides.clear()
+    assert TestClient(main.app).post("/task-batches", json=batch_payload()).status_code in (401, 403)

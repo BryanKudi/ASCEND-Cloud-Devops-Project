@@ -10,8 +10,6 @@ import subprocess as sp
 import time
 import zipfile
 
-import cv2
-import numpy as np
 import pytest
 from botocore.exceptions import ClientError
 from pydantic import ValidationError
@@ -21,7 +19,6 @@ from jobs import (
     BundleJob,
     job_adapter,
     worker_job_adapter,
-    DeblurJob,
     ExtractAudioJob,
     FormatConverterJob,
     ImageResizeJob,
@@ -168,29 +165,6 @@ def test_handle_dispatches_image_resize(monkeypatch):
 
     assert result == "processed/u1/out.png"
     assert seen["args"][1] == "u9"
-
-
-def test_process_image_deblur_uploads_result(captured, monkeypatch):
-    png = cv2.imencode(".png", np.zeros((4, 6, 3), np.uint8))[1].tobytes()
-
-    class PngBody:
-        def iter_chunks(self):
-            yield png
-
-    class FakeNet:
-        def setInput(self, blob):
-            self.shape = blob.shape
-
-        def forward(self):
-            return np.zeros(self.shape, np.float32)
-
-    monkeypatch.setattr(worker.s3, "download_stream", lambda key: PngBody())
-    monkeypatch.setattr(worker, "deblur_net", FakeNet())
-    job = DeblurJob(type="deblur", file_url="uploads/u1/blurry.png")
-    out = worker.process_image_deblur(job, "u1")
-
-    assert out == "processed/u1/blurry.png"
-    assert captured["upload"]["content_type"] == "image/png"
 
 
 def test_process_extract_audio_names_output_after_format(captured):

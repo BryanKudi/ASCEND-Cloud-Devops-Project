@@ -18,7 +18,6 @@ from jobs import (
     ExtractAudioJob,
     VideoQualityJob,
     ImageResizeJob,
-    DeblurJob,
     FormatConverterJob,
     TranscribeJob,
     BundleJob,
@@ -27,9 +26,6 @@ from jobs import (
 )
 from s3_client import S3Client, original_name
 from typing import assert_never
-import cv2
-import numpy as np
-from huggingface_hub import hf_hub_download
 
 queue = JobQueue()
 s3 = S3Client()
@@ -44,27 +40,6 @@ _AUDIO = {
 }
 
 
-# The EC2 worker is intentionally small.  Do not download/load the deblur model
-# until a deblur job arrives: loading it at import time consumes a substantial
-# part of the worker's RAM even for ffmpeg-only jobs.
-deblur_net = None
-MAX_DEBLUR_DIMENSION = int(os.getenv("MAX_DEBLUR_DIMENSION", "2048"))
-
-# OpenCV may otherwise create a thread per CPU core and briefly multiply the
-# memory required by a model inference.  This worker processes one job at a
-# time, so extra OpenCV threads do not improve throughput.
-cv2.setNumThreads(1)
-
-
-def get_deblur_net():
-    global deblur_net
-    if deblur_net is None:
-        deblur_model_path = hf_hub_download(
-            repo_id="opencv/deblurring_nafnet",
-            filename="deblurring_nafnet_2025may.onnx",
-        )
-        deblur_net = cv2.dnn.readNet(deblur_model_path)
-    return deblur_net
 # mkstemp instead of NamedTemporaryFile for src/dst: ffmpeg needs to open
 # these paths itself (as the input and as the output), and on Windows a
 # NamedTemporaryFile's own handle stays open/locked for the whole `with`
@@ -81,11 +56,6 @@ def get_deblur_net():
 VISIBILITY_EXTENSION_SECONDS = int(os.getenv("VISIBILITY_EXTENSION_SECONDS", "60"))
 HEARTBEAT_INTERVAL_SECONDS = int(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "20"))
 STALL_TIMEOUT_SECONDS = int(os.getenv("STALL_TIMEOUT_SECONDS", "60"))
-# The deblur model is a single opaque forward() call with no progress to
-# observe, so it gets a fixed grace period instead.
-DEBLUR_GRACE_SECONDS = int(os.getenv("DEBLUR_GRACE_SECONDS", "600"))
-
-
 class Heartbeat:
     """Extends a message's visibility for as long as beat() keeps being called."""
 
@@ -281,7 +251,7 @@ def process_video_quality(job: VideoQualityJob, user_id: str) -> str:
             duration=probe_duration(src_path),
         )
 
-        filename = os.path.basename(job.file_url)
+        filename = os.path.splitext(os.path.basename(job.file_url))[0] + ".mp4"
         with open(dst_path, "rb") as out:
             return s3.upload_stream(
                 user_id, filename, out, "video/mp4", prefix="processed"
@@ -289,61 +259,6 @@ def process_video_quality(job: VideoQualityJob, user_id: str) -> str:
     finally:
         os.remove(src_path)
         os.remove(dst_path)
-
-
-def process_image_deblur(job: DeblurJob, user_id: str) -> str:
-    suffix = os.path.splitext(job.file_url)[1] or ".jpg"
-    src_fd, src_path = tempfile.mkstemp(suffix=suffix)
-    dst_fd, dst_path = tempfile.mkstemp(suffix=suffix)
-    os.close(dst_fd)
-
-    try:
-        download(job.file_url, src_fd)
-        image = cv2.imread(src_path)
-        if image is None:
-            raise RuntimeError("Failed to read uploaded image.")
-        h, w = image.shape[:2]
-        largest_dimension = max(h, w)
-        if largest_dimension > MAX_DEBLUR_DIMENSION:
-            scale = MAX_DEBLUR_DIMENSION / largest_dimension
-            image = cv2.resize(
-                image,
-                (max(1, round(w * scale)), max(1, round(h * scale))),
-                interpolation=cv2.INTER_AREA,
-            )
-            h, w = image.shape[:2]
-        blob = cv2.dnn.blobFromImage(
-            image,
-            scalefactor=1 / 255.0,
-            size=(w, h),
-            mean=(0, 0, 0),
-            swapRB=True,
-            crop=False,
-        )
-        beat(grace=DEBLUR_GRACE_SECONDS)
-        net = get_deblur_net()
-        net.setInput(blob)
-        output = net.forward()
-        output = output.squeeze(0)
-        output = np.transpose(output, (1, 2, 0))
-        output = np.clip(output, 0, 1)
-        output = (output * 255).astype(np.uint8)
-        output = cv2.cvtColor(output, cv2.COLOR_RGB2BGR)
-
-        cv2.imwrite(dst_path, output)
-        content_type = (
-            mimetypes.guess_type(job.file_url)[0] or "application/octet-stream"
-        )
-        filename = os.path.basename(job.file_url)
-        with open(dst_path, "rb") as out:
-            return s3.upload_stream(
-                user_id, filename, out, content_type, prefix="processed"
-            )
-    finally:
-        if os.path.exists(src_path):
-            os.remove(src_path)
-        if os.path.exists(dst_path):
-            os.remove(dst_path)
 
 
 def process_image_resize(job: ImageResizeJob, user_id: str) -> str:
@@ -545,8 +460,6 @@ def handle(job: WorkerJob, user_id: str) -> str:
             return process_video_quality(job, user_id)
         case ImageResizeJob():
             return process_image_resize(job, user_id)
-        case DeblurJob():
-            return process_image_deblur(job, user_id)
         case FormatConverterJob():
             return convert_format(job, user_id)
         case TranscribeJob():

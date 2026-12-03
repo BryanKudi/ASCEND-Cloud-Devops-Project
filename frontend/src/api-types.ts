@@ -225,16 +225,6 @@ export interface components {
             /** Task Ids */
             task_ids: string[];
         };
-        /** DeblurJob */
-        DeblurJob: {
-            /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
-             */
-            type: "deblur";
-            /** File Url */
-            file_url: string;
-        };
         /** ExtractAudioJob */
         ExtractAudioJob: {
             /**
@@ -539,7 +529,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["TranscodeJob"] | components["schemas"]["TrimJob"] | components["schemas"]["ExtractAudioJob"] | components["schemas"]["VideoQualityJob"] | components["schemas"]["ImageResizeJob"] | components["schemas"]["DeblurJob"] | components["schemas"]["FormatConverterJob"] | components["schemas"]["TranscribeJob"];
+                "application/json": components["schemas"]["TranscodeJob"] | components["schemas"]["TrimJob"] | components["schemas"]["ExtractAudioJob"] | components["schemas"]["VideoQualityJob"] | components["schemas"]["ImageResizeJob"] | components["schemas"]["FormatConverterJob"] | components["schemas"]["TranscribeJob"];
             };
         };
         responses: {

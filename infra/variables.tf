@@ -24,18 +24,17 @@ variable "max_receive_count" {
 
 # --- Secrets pushed into SSM Parameter Store ------------------------------
 # These are read by the EC2 worker at boot (see ec2.tf / user_data.sh.tftpl).
-# Pass them in via terraform.tfvars or TF_VAR_* env vars — never commit real
-# values. Empty defaults let `plan` run without them, but the worker won't be
-# able to reach Supabase until they're set.
-variable "db_url" {
-  description = "Supabase Postgres URL (stored as a SecureString in SSM)."
+# Pass them in via TF_VAR_* env vars — never commit real values. The Python
+# provisioner prompts for missing values and exports them for Terraform.
+variable "supabase_url" {
+  description = "Supabase project API URL (stored as a SecureString in SSM)."
   type        = string
   default     = ""
   sensitive   = true
 }
 
-variable "db_service_key" {
-  description = "Supabase service-role key (stored as a SecureString in SSM)."
+variable "supabase_secret_key" {
+  description = "Supabase sb_secret_ API key (stored as a SecureString in SSM)."
   type        = string
   default     = ""
   sensitive   = true
@@ -43,7 +42,7 @@ variable "db_service_key" {
 
 # --- EC2 worker -----------------------------------------------------------
 variable "instance_type" {
-  description = "EC2 instance type for the lightweight worker. Deblur runs on Lambda."
+  description = "EC2 instance type for the media worker."
   type        = string
   default     = "t3.micro"
 }
@@ -66,11 +65,4 @@ variable "worker_branch" {
   type        = string
   default     = "main"
 }
-
-variable "deblur_image_tag" {
-  description = "Tag of the deblur Lambda container image in ECR."
-  type        = string
-  default     = "latest"
-}
-
 

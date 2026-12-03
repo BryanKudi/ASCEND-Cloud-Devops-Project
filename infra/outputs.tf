@@ -9,11 +9,6 @@ output "dlq_url" {
   value       = aws_sqs_queue.jobs_dlq.url
 }
 
-output "deblur_queue_url" {
-  description = "URL of the Lambda deblur queue."
-  value       = aws_sqs_queue.deblur.url
-}
-
 # S3_BUCKET_NAME in env
 output "bucket_name" {
   description = "Name of the S3 file storage bucket"
