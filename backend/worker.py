@@ -6,30 +6,28 @@ import subprocess
 import tempfile
 import threading
 import time
+import zipfile
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from functools import cache
 from pydantic import ValidationError
+from botocore.exceptions import ClientError
 from job_queue import JobQueue
 from db.client import database
 from jobs import (
-    JobRequest,
+    WorkerJob,
     TranscodeJob,
     TrimJob,
     ExtractAudioJob,
     VideoQualityJob,
     ImageResizeJob,
-    DeblurJob,
     FormatConverterJob,
     TranscribeJob,
-    job_adapter,
+    BundleJob,
+    worker_job_adapter,
     VIDEO_FORMATS,
 )
-from s3_client import S3Client
+from s3_client import S3Client, original_name
 from typing import assert_never
-import cv2
-import numpy as np
-from huggingface_hub import hf_hub_download
 
 queue = JobQueue()
 s3 = S3Client()
@@ -42,19 +40,6 @@ _AUDIO = {
     "wav": (["-c:a", "pcm_s16le"], "audio/wav"),
     "aac": (["-c:a", "aac", "-b:a", "192k"], "audio/aac"),
 }
-
-
-@cache
-def get_deblur_net():
-    path = hf_hub_download(
-        repo_id="opencv/deblurring_nafnet",
-        filename="deblurring_nafnet_2025may.onnx",
-    )
-    return cv2.dnn.readNet(path)
-
-
-class InvalidMedia(RuntimeError):
-    pass
 
 
 # mkstemp instead of NamedTemporaryFile for src/dst: ffmpeg needs to open
@@ -73,11 +58,6 @@ class InvalidMedia(RuntimeError):
 VISIBILITY_EXTENSION_SECONDS = int(os.getenv("VISIBILITY_EXTENSION_SECONDS", "60"))
 HEARTBEAT_INTERVAL_SECONDS = int(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "20"))
 STALL_TIMEOUT_SECONDS = int(os.getenv("STALL_TIMEOUT_SECONDS", "60"))
-# The deblur model is a single opaque forward() call with no progress to
-# observe, so it gets a fixed grace period instead.
-DEBLUR_GRACE_SECONDS = int(os.getenv("DEBLUR_GRACE_SECONDS", "600"))
-
-
 class Heartbeat:
     """Extends a message's visibility for as long as beat() keeps being called."""
 
@@ -229,7 +209,10 @@ def run_ffmpeg(args: list[str], duration: float | None = None) -> None:
     Raises CalledProcessError (with ffmpeg's stderr) on a non-zero exit so the
     run loop marks the job failed.
     """
-    cmd = ["ffmpeg", "-y", "-nostats", "-loglevel", "error", "-progress", "pipe:1", *args]
+    cmd = [
+        "ffmpeg", "-y", "-nostats", "-loglevel", "error", "-progress", "pipe:1",
+        "-threads", "1", *args,
+    ]
     with tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True)
         last_position = None
@@ -273,7 +256,7 @@ def process_video_quality(job: VideoQualityJob, user_id: str) -> str:
             duration=probe_duration(src_path),
         )
 
-        filename = os.path.basename(job.file_url)
+        filename = os.path.splitext(os.path.basename(job.file_url))[0] + ".mp4"
         with open(dst_path, "rb") as out:
             return s3.upload_stream(
                 user_id, filename, out, "video/mp4", prefix="processed"
@@ -281,52 +264,6 @@ def process_video_quality(job: VideoQualityJob, user_id: str) -> str:
     finally:
         os.remove(src_path)
         os.remove(dst_path)
-
-
-def process_image_deblur(job: DeblurJob, user_id: str) -> str:
-    suffix = os.path.splitext(job.file_url)[1] or ".jpg"
-    src_fd, src_path = tempfile.mkstemp(suffix=suffix)
-    dst_fd, dst_path = tempfile.mkstemp(suffix=suffix)
-    os.close(dst_fd)
-
-    try:
-        download(job.file_url, src_fd)
-        image = cv2.imread(src_path)
-        if image is None:
-            raise InvalidMedia("Failed to read uploaded image.")
-        h, w = image.shape[:2]
-        blob = cv2.dnn.blobFromImage(
-            image,
-            scalefactor=1 / 255.0,
-            size=(w, h),
-            mean=(0, 0, 0),
-            swapRB=True,
-            crop=False,
-        )
-        beat(grace=DEBLUR_GRACE_SECONDS)
-        deblur_net = get_deblur_net()
-        deblur_net.setInput(blob)
-        output = deblur_net.forward()
-        output = output.squeeze(0)
-        output = np.transpose(output, (1, 2, 0))
-        output = np.clip(output, 0, 1)
-        output = (output * 255).astype(np.uint8)
-        output = cv2.cvtColor(output, cv2.COLOR_RGB2BGR)
-
-        cv2.imwrite(dst_path, output)
-        content_type = (
-            mimetypes.guess_type(job.file_url)[0] or "application/octet-stream"
-        )
-        filename = os.path.basename(job.file_url)
-        with open(dst_path, "rb") as out:
-            return s3.upload_stream(
-                user_id, filename, out, content_type, prefix="processed"
-            )
-    finally:
-        if os.path.exists(src_path):
-            os.remove(src_path)
-        if os.path.exists(dst_path):
-            os.remove(dst_path)
 
 
 def process_image_resize(job: ImageResizeJob, user_id: str) -> str:
@@ -380,10 +317,10 @@ def convert_format(job: FormatConverterJob, user_id: str) -> str:
         )
 
         content_type = mimetypes.guess_type(dst_path)[0] or "application/octet-stream"
-        filename = os.path.basename(job.file_url)
+        stem = os.path.splitext(os.path.basename(job.file_url))[0]
         with open(dst_path, "rb") as out:
             return s3.upload_stream(
-                user_id, filename, out, content_type, prefix="processed"
+                user_id, f"{stem}.{job.output_format}", out, content_type, prefix="processed"
             )
     finally:
         os.remove(src_path)
@@ -462,7 +399,61 @@ def process_extract_audio(job: ExtractAudioJob, user_id: str) -> str:
         os.remove(dst_path)
 
 
-def handle(job: JobRequest, user_id: str) -> str:
+def _unique_name(name: str, used: set[str]) -> str:
+    candidate = name
+    stem, ext = os.path.splitext(name)
+    n = 2
+    while candidate in used:
+        candidate = f"{stem} ({n}){ext}"
+        n += 1
+    used.add(candidate)
+    return candidate
+
+
+def _is_missing(err: ClientError) -> bool:
+    return err.response.get("Error", {}).get("Code") in ("NoSuchKey", "404")
+
+
+def process_bundle(job: BundleJob, user_id: str) -> str:
+    """ZIP the results listed in the job's manifest (see routers/bundles.py)."""
+    manifest = json.loads(s3.download_stream(job.file_url).read())
+    own = f"processed/{user_id}/"
+    keys = [k for k in manifest.get("files", []) if isinstance(k, str) and k.startswith(own)]
+
+    zip_fd, zip_path = tempfile.mkstemp(suffix=".zip")
+    os.close(zip_fd)
+    try:
+        used: set[str] = set()
+        added = 0
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for i, key in enumerate(keys):
+                try:
+                    body = s3.download_stream(key)
+                except ClientError as e:
+                    if not _is_missing(e):
+                        raise
+                    # Deleted after the ZIP was requested; leave it out.
+                    print(f"bundle {job.file_url}: skipping missing {key}")
+                    continue
+                with zf.open(_unique_name(original_name(key), used), "w", force_zip64=True) as dst:
+                    for chunk in body.iter_chunks():
+                        dst.write(chunk)
+                        beat()
+                added += 1
+                report_progress((i + 1) / len(keys) * 100)
+
+        if added == 0:
+            raise ValueError("none of the requested results are available any more")
+
+        with open(zip_path, "rb") as out:
+            return s3.upload_stream(
+                user_id, f"results-{added}-files.zip", out, "application/zip", prefix="bundles"
+            )
+    finally:
+        os.remove(zip_path)
+
+
+def handle(job: WorkerJob, user_id: str) -> str:
     match job:
         case TranscodeJob():
             raise NotImplementedError("transcode")
@@ -474,12 +465,12 @@ def handle(job: JobRequest, user_id: str) -> str:
             return process_video_quality(job, user_id)
         case ImageResizeJob():
             return process_image_resize(job, user_id)
-        case DeblurJob():
-            return process_image_deblur(job, user_id)
         case FormatConverterJob():
             return convert_format(job, user_id)
         case TranscribeJob():
             raise NotImplementedError("transcribe")
+        case BundleJob():
+            return process_bundle(job, user_id)
         case _:
             assert_never(job)
 
@@ -487,8 +478,6 @@ def handle(job: JobRequest, user_id: str) -> str:
 def permanent_error(error: Exception, job_type: str) -> str | None:
     if isinstance(error, (ValidationError, NotImplementedError)):
         return "This job type or its settings are unsupported."
-    if isinstance(error, InvalidMedia):
-        return str(error)
     if isinstance(error, subprocess.CalledProcessError):
         detail = error.stderr or b""
         if job_type == "extract_audio" and b"matches no streams" in detail:
@@ -520,7 +509,7 @@ def process_message(msg: dict, max_attempts: int) -> None:
     delay = None
     with Heartbeat(receipt), Progress(job_id, attempt):
         try:
-            job = job_adapter.validate_python(body)
+            job = worker_job_adapter.validate_python(body)
             output = handle(job, user_id)
         except Exception as error:
             reason = permanent_error(error, body.get("type", ""))

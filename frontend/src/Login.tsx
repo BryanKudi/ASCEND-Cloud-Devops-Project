@@ -27,25 +27,46 @@ export default function Login({ onLogin }: { onLogin: (token: string, username: 
 
   return (
     <main className="login">
+      <section className="login-intro" aria-label="About Ascend">
+        <span className="logo">ASCEND</span>
+        <div>
+          <span className="eyebrow">Your media workspace</span>
+          <h1>A little less work.<br />A lot more ready.</h1>
+          <p>Resize images, prepare videos, and save the steps you use most. Your files, ready for what comes next.</p>
+        </div>
+        <div className="login-capabilities"><span>Image processing</span><span>Video tools</span><span>Batch workflows</span></div>
+      </section>
+      <div className="login-panel">
       <form className="card login-card" onSubmit={handleSubmit}>
-        <h1 className="logo">ASCEND</h1>
+        <div className="login-heading">
+          <h2>{mode === "login" ? "Welcome back" : "Create your account"}</h2>
+          <p className="muted">{mode === "login" ? "Sign in to your workspace." : "A workspace for your files and workflows."}</p>
+        </div>
+        <label className="field">
+        <span className="field-label">Username</span>
         <input
+          autoComplete="username"
           placeholder="Username"
           value={username}
           onChange={(e) => setUsername(e.target.value)}
           required
           autoFocus
         />
+        </label>
+        <label className="field">
+        <span className="field-label">Password</span>
         <input
           type="password"
+          autoComplete={mode === "login" ? "current-password" : "new-password"}
           placeholder="Password"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           required
         />
-        {error && <p className="error">{error}</p>}
+        </label>
+        {error && <p className="error" role="alert">{error}</p>}
         <button className="primary" type="submit" disabled={loading}>
-          {loading ? "…" : mode === "login" ? "Sign in" : "Create account"}
+          {loading ? "Please wait…" : mode === "login" ? "Sign in" : "Create account"}
         </button>
         <button
           type="button"
@@ -58,6 +79,7 @@ export default function Login({ onLogin }: { onLogin: (token: string, username: 
           {mode === "login" ? "Need an account? Sign up" : "Have an account? Sign in"}
         </button>
       </form>
+      </div>
     </main>
   );
 }

@@ -53,8 +53,8 @@ resource "aws_iam_role_policy_attachment" "worker_ssm_read" {
 }
 
 # Enables Session Manager ("aws ssm start-session") so we can get a shell on the
-# box without opening SSH / port 22. Matches the session-manager-plugin prereq
-# checked in init.sh.
+# box without opening SSH / port 22. The provisioner checks for the
+# session-manager-plugin on the client.
 resource "aws_iam_role_policy_attachment" "worker_ssm_core" {
   role       = aws_iam_role.worker.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
@@ -67,7 +67,8 @@ resource "aws_iam_instance_profile" "worker" {
 
 # --- Network ---------------------------------------------------------------
 # No inbound rules: all access is via Session Manager over the instance's
-# outbound HTTPS. Egress is open so the worker can reach SQS, SSM, and Supabase.
+# outbound HTTPS. Egress is open so the worker and API can reach AWS services,
+# Supabase, and package sources.
 resource "aws_security_group" "worker" {
   name        = "${var.project_name}-worker"
   description = "Egress-only SG for the ${var.project_name} worker (managed via SSM)."
@@ -90,8 +91,7 @@ resource "aws_instance" "worker" {
   iam_instance_profile   = aws_iam_instance_profile.worker.name
   vpc_security_group_ids = [aws_security_group.worker.id]
 
-  # Python deps (opencv, numpy, ...), ffmpeg, the deblur model, and per-job
-  # temp files all land on the root disk. 30 GB is the free-tier ceiling.
+  # Python dependencies, ffmpeg, and per-job temp files use the root disk.
   root_block_device {
     volume_size = 20
     volume_type = "gp3"
@@ -104,9 +104,9 @@ resource "aws_instance" "worker" {
     repo_branch = var.worker_branch
   })
 
-  # Re-run user_data if the template changes (otherwise it only runs at first
-  # boot). Cheap for a single dev worker; drop this for a long-lived fleet.
-  user_data_replace_on_change = true
+  # Runtime deployments are performed through the API/SSM deploy flow; changing
+  # this template must not replace a live worker and lose its EBS root disk.
+  user_data_replace_on_change = false
 
   tags = { Name = "${var.project_name}-worker" }
 }

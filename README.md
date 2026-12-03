@@ -21,22 +21,27 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Create `backend/.env`. `./infra/init.sh` writes the AWS values; add the rest yourself:
+`python3 infra/init.py` writes AWS values and prompts for the Supabase settings.
+If you configure `backend/.env` manually, use:
 
 ```
 AWS_REGION=us-east-2
 SQS_QUEUE_URL=<from init.sh>
 S3_BUCKET_NAME=<from init.sh>
-DB_URL=https://<your-ref>.supabase.co
-DB_SERVICE_KEY=<supabase service key>
+SUPABASE_URL=https://<your-ref>.supabase.co
+SUPABASE_SECRET_KEY=<sb_secret_... from Supabase Settings > API Keys>
 SECRET_KEY=<python3 -c "import secrets;print(secrets.token_hex(32))">
 ```
+
+`SUPABASE_SECRET_KEY` is a server-only Supabase key with elevated access. The
+separate `SECRET_KEY` signs this app's own login tokens. The frontend calls the
+FastAPI backend and does not need a Supabase publishable key.
 
 Then run the API and the worker in two terminals (both from `backend/`, venv activated):
 
 ```bash
 uvicorn main:app --reload      # API on http://localhost:8000
-python worker.py               # first deblur job downloads the model
+python worker.py               # starts polling the SQS queue
 ```
 
 Restart both after editing `.env`. Run the tests with `pytest`.
@@ -51,7 +56,14 @@ npm install
 npm run dev                    # http://localhost:5173
 ```
 
-Open http://localhost:5173, create an account, and submit a job. The frontend calls the API at `http://localhost:8000` by default; set `VITE_API_BASE` to point it elsewhere. The API only accepts browser requests from `http://localhost:5173` (CORS in `backend/main.py`).
+Open http://localhost:5173, create an account, and submit a job. FastAPI runs locally and uses AWS S3/SQS plus Supabase; the EC2 instance is only an SQS worker. The dashboard receives task snapshots over `/ws/tasks`. The EC2 security group has no inbound rules, so it is not an API host and is not reachable from the public internet.
+
+The **Workflow recipes** view lets signed-in users save reusable bundles of
+existing media operations and run them against batches of files. Apply
+`backend/db/migrations/2026-11-15_recipes.sql` to Supabase before using saved
+recipes. Recipe runs use the existing `/upload`, `/tasks`, S3, SQS, and worker
+flow; no Terraform changes are needed. For a browser-only walkthrough, see the
+local demo instructions in [frontend/README.md](frontend/README.md).
 
 After changing backend request models, regenerate the frontend's API types with `npm run gen:api` (the API must be running).
 

@@ -19,7 +19,7 @@ data "aws_iam_policy_document" "jobs_access" {
   }
 
   statement {
-    sid = "FileStorageAccess"
+    sid    = "FileStorageAccess"
     effect = "Allow"
     actions = [
       "s3:PutObject",
@@ -95,16 +95,18 @@ resource "aws_ssm_parameter" "bucket_name" {
   value = aws_s3_bucket.file_storage.bucket
 }
 
+# Keep these SSM parameter paths stable for existing Terraform state; the
+# worker bootstrap exports them under SUPABASE_URL/SUPABASE_SECRET_KEY.
 resource "aws_ssm_parameter" "db_url" {
   name  = "/${var.project_name}/db_url"
   type  = "SecureString"
-  value = var.db_url
+  value = var.supabase_url
 }
 
 resource "aws_ssm_parameter" "db_service_key" {
   name  = "/${var.project_name}/db_service_key"
   type  = "SecureString"
-  value = var.db_service_key
+  value = var.supabase_secret_key
 }
 
 # Read-only access to the parameters above, granted to the worker's instance

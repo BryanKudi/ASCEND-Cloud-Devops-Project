@@ -1,14 +1,15 @@
 // Thin client for the ASCEND FastAPI backend.
 //
-// Types are NOT hand-written here — they are generated from the backend's
-// OpenAPI schema into ./api-types.ts. Regenerate after backend changes with:
-//   npm run gen:api        (backend must be running on :8000)
-// The Pydantic models (backend/jobs/jobs.py + routers) stay the single
-// source of truth.
+// Existing task and auth request types come from the generated OpenAPI schema
+// in ./api-types.ts. Recipe types below are temporary contracts for the new
+// scaffold; regenerate the schema types with `npm run gen:api` once the backend
+// is running after the recipe API shape settles.
 
+import type { Job } from "./jobs";
 import type { paths } from "./api-types";
 
 const API_BASE = import.meta.env.VITE_API_BASE ?? "http://localhost:8000";
+const WS_BASE = API_BASE.replace(/^http/, "ws");
 
 // Request bodies pulled straight from the generated schema, so the
 // transcode/trim/extract_audio discriminated union is always in sync.
@@ -18,8 +19,34 @@ type LoginBody =
   paths["/auth/login"]["post"]["requestBody"]["content"]["application/json"];
 type RegisterBody =
   paths["/auth/register"]["post"]["requestBody"]["content"]["application/json"];
+type CreateBundleBody =
+  paths["/bundles"]["post"]["requestBody"]["content"]["application/json"];
 
-export type { CreateTaskBody, LoginBody, RegisterBody };
+// "Download all as ZIP" state (routers/bundles.py).
+export type Bundle = {
+  status: Job["status"];
+  progress: number | null;
+  download_url: string | null;
+};
+
+export type { CreateTaskBody, LoginBody, RegisterBody, CreateBundleBody };
+
+export type RecipeStep =
+  | { type: "image_resize"; params: { width: number; height: number } }
+  | { type: "trim"; params: { start_seconds: number; end_seconds: number } }
+  | { type: "video_quality"; params: { resolution: "720p" | "1080p" | "4k" } }
+  | { type: "format_converter"; params: { output_format: "mp4" | "mov" | "avi" | "webm" | "jpg" | "png" | "webp" } };
+
+export type Recipe = {
+  id: string;
+  name: string;
+  description: string;
+  steps: RecipeStep[];
+  is_builtin: boolean;
+  created_at?: string | null;
+};
+
+export type RecipeDefinition = Pick<Recipe, "name" | "description" | "steps">;
 
 export class ApiError extends Error {
   status: number;
@@ -89,6 +116,10 @@ export const api = {
   upload,
   createTask: (job: CreateTaskBody) =>
     request("/tasks", { method: "POST", body: JSON.stringify(job) }),
+  createBatch: (name: string, jobs: CreateTaskBody[]) =>
+    request<{ batch_id: string; task_ids: string[]; failed_count: number }>("/task-batches", {
+      method: "POST", body: JSON.stringify({ name, jobs }),
+    }),
   listTasks: () => request("/tasks"),
   getTask: (id: string) => request(`/tasks/${id}`),
   getTaskResult: (id: string) => request(`/tasks/${id}/result`),
@@ -96,10 +127,40 @@ export const api = {
     request<{ input_url: string; output_url: string | null }>(`/tasks/${id}/files`),
   deleteTask: (id: string) => request(`/tasks/${id}`, { method: "DELETE" }),
 
+  // One ZIP of several jobs' results
+  createBundle: (task_ids: string[]) =>
+    request<{ bundle_id: string }>("/bundles", {
+      method: "POST",
+      body: JSON.stringify({ task_ids } satisfies CreateBundleBody),
+    }),
+  getBundle: (id: string) => request<Bundle>(`/bundles/${id}`),
+  deleteBundle: (id: string) => request(`/bundles/${id}`, { method: "DELETE" }),
+
+  // Saved recipes. Running one submits ordinary /upload + /tasks requests.
+  listRecipes: () => request<{ recipes: Recipe[] }>("/recipes"),
+  createRecipe: (recipe: RecipeDefinition) =>
+    request<{ recipe: Recipe }>("/recipes", { method: "POST", body: JSON.stringify(recipe) }),
+  updateRecipe: (id: string, recipe: RecipeDefinition) =>
+    request<{ recipe: Recipe }>(`/recipes/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(recipe) }),
+  deleteRecipe: (id: string) =>
+    request<{ message: string }>(`/recipes/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
   // Auth.
   login: (creds: LoginBody) =>
     request("/auth/login", { method: "POST", body: JSON.stringify(creds) }),
   register: (creds: RegisterBody) =>
     request("/auth/register", { method: "POST", body: JSON.stringify(creds) }),
   logout: () => request("/auth/logout", { method: "POST" }),
+
+  subscribeToTasks: (onTasks: (tasks: unknown[]) => void) => {
+    const token = localStorage.getItem("token");
+    const socket = new WebSocket(
+      `${WS_BASE}/ws/tasks?token=${encodeURIComponent(token ?? "")}`,
+    );
+    socket.onmessage = (event) => {
+      const message = JSON.parse(event.data) as { type?: string; tasks?: unknown[] };
+      if (message.type === "tasks" && message.tasks) onTasks(message.tasks);
+    };
+    return socket;
+  },
 };

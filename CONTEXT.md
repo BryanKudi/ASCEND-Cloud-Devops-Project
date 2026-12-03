@@ -1,7 +1,7 @@
 # ASCEND — Project Context
 
 A cloud media-processing platform. Users upload an image or video through a web
-UI and pick a task (resize, deblur, format conversion); jobs are queued,
+UI and pick a task (resize, format conversion); jobs are queued,
 processed asynchronously by a worker, and results are stored and made available
 for download.
 
@@ -26,9 +26,9 @@ React/Vite frontend  ──HTTP──▶  FastAPI backend  ──insert──▶
 - **Backend** (FastAPI) validates requests, writes a row to the `jobs` table,
   and enqueues the job on SQS. It does **not** process jobs itself.
 - **Worker** (`worker.py`) long-polls SQS, runs the job (downloads input from S3,
-  runs `ffmpeg` or OpenCV, uploads output to S3), and updates the DB row
+  runs `ffmpeg`, uploads output to S3, and updates the DB row
   (`status`, `progress`, `output_key`). Five job types have real handlers:
-  `image_resize`, `deblur`, `format_converter`, `trim`, `video_quality`.
+  `image_resize`, `format_converter`, `trim`, `video_quality`, `extract_audio`.
   `transcode` / `extract_audio` are `pass` stubs and `transcribe` has no handler
   at all — see *Job types* below.
 - **Infra** (Terraform) provisions the SQS queue, a dead-letter queue, and IAM
@@ -70,6 +70,9 @@ React/Vite frontend  ──HTTP──▶  FastAPI backend  ──insert──▶
     attaches `Bearer` token from `localStorage`.
   - `src/api-types.ts` — types generated from the backend OpenAPI schema
     (`npm run gen:api`, backend must be running).
+- **Folder upload:** pick one file or a whole folder. For a folder, `planFiles()`
+  (`src/jobs.ts`) skips files that don't fit the job, each file becomes its own job,
+  and `src/RunSummary.tsx` shows the run and offers "Download all as ZIP".
 - **Integration status:** every task offered in the UI works end-to-end. The UI
   deliberately exposes only 3 of the 5 implemented job types — see *Next steps*.
 - **No route guards:** `/dashboard`, `/jobs`, `/marketplace` render for signed-out
@@ -88,13 +91,14 @@ React/Vite frontend  ──HTTP──▶  FastAPI backend  ──insert──▶
   - `GET /tasks/{id}` — fetch one job.
   - `GET /tasks/{id}/result` — presigned output URL (404 until job done).
   - `DELETE /tasks/{id}` — delete a job.
+  - `POST /bundles`, `GET /bundles/{id}`, `DELETE /bundles/{id}` — ZIP of the caller's
+    finished results (`routers/bundles.py`). `/tasks` routes hide these `bundle` rows.
   - `POST /auth/register|login|logout` — **implemented** (JWT). All `/tasks` and
     `/upload` routes require a `Bearer` token (`get_current_user`).
 - **Auth signing:** JWTs are signed with the `SECRET_KEY` env var (self-generated).
 - **Job types** (`jobs/jobs.py`) — Pydantic discriminated union on `type`.
   "In UI" means the frontend can submit it (`frontend/src/tasks.ts`):
   - `image_resize`: `file_url`, `width`, `height` — **implemented, in UI.**
-  - `deblur`: `file_url` — **implemented, in UI** (OpenCV, not ffmpeg).
   - `format_converter`: `file_url`, `input_format`, `output_format` —
     **implemented, in UI.** A `model_validator` rejects video↔image conversion
     and same-format conversion; the UI derives `input_format` from the uploaded
@@ -111,19 +115,16 @@ React/Vite frontend  ──HTTP──▶  FastAPI backend  ──insert──▶
   - `transcribe`: `file_url` — ⚠️ schema and IAM permissions only. **No worker
     handler**, so it falls through to `assert_never` and the message is redelivered
     until it lands in the DLQ. Do not expose in the UI.
+  - `bundle`: internal ZIP job, not in `JobRequest`, so users can't create it.
 - **S3** (`s3_client.py`, `S3Client`): `upload_stream` / `download_stream` /
   `get_output_url` (24h presigned) / `delete_object`. `file_url` values are S3 keys.
 - **Worker** (`worker.py`): polls SQS, sets `processing` → `done` (with
   `progress: 100` + `output_key`) / `failed`. Handlers: `process_image_resize`
   (ffmpeg `scale=width:height`), `process_video_quality` (ffmpeg `scale=-2:height`,
   libx264/aac → `processed/`), `process_trim` (ffmpeg `-ss`/`-to`),
-  `convert_format` (ffmpeg), `process_image_deblur` (OpenCV + a model pulled from
-  Hugging Face). Dispatch is a `match` on the job class in `handle()`.
+  `convert_format` (ffmpeg). Dispatch is a `match` on the job class in `handle()`.
   - ⚠️ On a handler exception the row is marked `failed` but the SQS message is
     **not** deleted, so it is redelivered until it reaches the DLQ.
-  - Local runs need `opencv-python` (`import cv2`) — not installed in
-    `backend/.venv_run`, so the worker only runs on the provisioned EC2 instance
-    unless you install it.
 - **Tests** (`backend/tests/`): `test_jobs.py`, `test_tasks_api.py`,
   `test_worker.py`; run with `pytest` (config in `pytest.ini`, fixtures in `conftest.py`).
 
@@ -157,12 +158,16 @@ React/Vite frontend  ──HTTP──▶  FastAPI backend  ──insert──▶
 # AWS / SQS / S3 (written by init.sh from terraform output)
 SQS_QUEUE_URL, SQS_DLQ_URL, S3_BUCKET_NAME, AWS_REGION,
 AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
-# Supabase (from project settings) — add manually
-DB_URL, DB_SERVICE_KEY
+# Supabase (server-only values from project settings)
+SUPABASE_URL, SUPABASE_SECRET_KEY (sb_secret_...)
 # App JWT signing secret — self-generated, add manually
 SECRET_KEY
 ```
 `SECRET_KEY`: any random string (`python3 -c "import secrets;print(secrets.token_hex(32))"`).
+`SUPABASE_SECRET_KEY` is separate and grants elevated Supabase access; do not
+expose it to the browser. The backend accepts legacy `DB_URL` and
+`DB_SERVICE_KEY` names temporarily; the provisioner migrates `DB_URL` but
+requires a current `sb_secret_...` key.
 Frontend reads `VITE_API_BASE` (defaults to `http://localhost:8000` — no `.env` needed for local dev).
 
 **Dependency tiers when running locally:**
@@ -195,7 +200,7 @@ Frontend reads `VITE_API_BASE` (defaults to `http://localhost:8000` — no `.env
 - [x] File upload endpoint (`POST /upload` → S3 key).
 - [x] Typed frontend API client; `LoginPage` now goes through it (it used to
       hardcode `http://localhost:8000` and ignore `VITE_API_BASE`).
-- [x] **`image_resize`, `deblur` and `format_converter` wired end-to-end**
+- [x] **`image_resize` and `format_converter` wired end-to-end**
       (Dashboard → upload → job → result).
 - [x] `video_quality` + `trim` implemented in the worker (not exposed in the UI).
 - [x] `/jobs` is real (`useJobs` → `api.listTasks`), with status filters, download
@@ -207,7 +212,7 @@ Frontend reads `VITE_API_BASE` (defaults to `http://localhost:8000` — no `.env
 - [x] EC2 worker provisioning (Terraform + systemd + Python 3.11 + static ffmpeg).
 
 **Testable end-to-end today** (see `RUNBOOK.md`): via the UI — register at
-`/login` → Dashboard → pick Image Resize, Deblur, or Format Converter → upload a
+`/login` → Dashboard → pick Image Resize or Format Converter → upload a
 file → job processes → view result. Or via curl against the backend directly.
 
 **Suggested next task:** add `video_quality` and `trim` to `TASKS` in

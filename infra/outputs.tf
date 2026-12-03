@@ -12,7 +12,7 @@ output "dlq_url" {
 # S3_BUCKET_NAME in env
 output "bucket_name" {
   description = "Name of the S3 file storage bucket"
-  value = aws_s3_bucket.file_storage.bucket
+  value       = aws_s3_bucket.file_storage.bucket
 }
 
 output "aws_region" {
@@ -46,3 +46,4 @@ output "worker_public_ip" {
   description = "Public IP of the worker (for debugging; access is normally via SSM)."
   value       = aws_instance.worker.public_ip
 }
+

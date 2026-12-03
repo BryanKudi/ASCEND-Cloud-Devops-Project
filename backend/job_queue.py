@@ -4,8 +4,8 @@ import boto3
 
 
 class JobQueue:
-    def __init__(self):
-        self.queue_url = os.getenv("SQS_QUEUE_URL")
+    def __init__(self, queue_url: str | None = None):
+        self.queue_url = queue_url or os.getenv("SQS_QUEUE_URL")
         # boto3 reads AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY from the env automatically
         self.sqs = boto3.client("sqs", region_name=os.getenv("AWS_REGION", "us-east-1"))
 

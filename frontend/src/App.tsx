@@ -1,6 +1,7 @@
 import { useState } from "react";
 import Login from "./Login";
 import Dashboard from "./Dashboard";
+import { DEMO_MODE } from "./config";
 
 export default function App() {
   const [username, setUsername] = useState(() =>
@@ -21,6 +22,8 @@ export default function App() {
 
   return username ? (
     <Dashboard username={username} onLogout={handleLogout} />
+  ) : DEMO_MODE ? (
+    <Dashboard username="Demo User" onLogout={() => {}} />
   ) : (
     <Login onLogin={handleLogin} />
   );

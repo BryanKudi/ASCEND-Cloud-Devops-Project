@@ -7,15 +7,16 @@ from .jobs import (
     FormatConverterJob,
     TranscribeJob,
     JobRequest,
-    DeblurJob,
+    BundleJob,
+    WorkerJob,
     job_adapter,
+    worker_job_adapter,
     VIDEO_FORMATS,
 )
 
 __all__ = [
     "TranscodeJob",
     "TrimJob",
-    "DeblurJob",
     "ExtractAudioJob",
     "JobRequest",
     "job_adapter",
@@ -23,5 +24,8 @@ __all__ = [
     "ImageResizeJob",
     "FormatConverterJob",
     "TranscribeJob",
+    "BundleJob",
+    "WorkerJob",
+    "worker_job_adapter",
     "VIDEO_FORMATS",
 ]

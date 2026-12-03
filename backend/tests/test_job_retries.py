@@ -1,5 +1,7 @@
+import io
 import json
 import subprocess
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -48,14 +50,15 @@ def job(monkeypatch):
     monkeypatch.setattr(worker, "database", SimpleNamespace(table=lambda name: Query(row)))
     monkeypatch.setattr(worker.s3, "delete_object", Mock())
     queue = Mock()
-    handler = Mock(return_value="processed/u/result.mp3")
+    handler = Mock(wraps=worker.handle)
     monkeypatch.setattr(worker, "queue", queue)
     monkeypatch.setattr(worker, "handle", handler)
 
-    def deliver(attempt):
+    def deliver(attempt, task=None):
         worker.process_message({
-            "Body": json.dumps({"job_id": "j", "user_id": "u", "type": "extract_audio",
-                                "file_url": "uploads/u/video.mp4", "format": "mp3"}),
+            "Body": json.dumps({"job_id": "j", "user_id": "u", **(task or {
+                "type": "extract_audio", "file_url": "uploads/u/video.mp4", "format": "mp3",
+            })}),
             "ReceiptHandle": f"receipt-{attempt}",
             "Attributes": {"ApproximateReceiveCount": str(attempt)},
         }, 3)
@@ -103,6 +106,8 @@ def test_exhausted_deliveries_go_to_dead_letter_queue(job):
 
 def test_redelivery_after_worker_stops_and_stale_completion(job):
     row, queue, handler, deliver = job
+    handler.return_value = "processed/u/result.mp3"
+
     def overlap(*args):
         handler.side_effect = None
         deliver(2)
@@ -114,3 +119,27 @@ def test_redelivery_after_worker_stops_and_stale_completion(job):
     assert row["output_key"] == "processed/u/result.mp3"
     queue.delete.assert_called_once_with("receipt-2")
     worker.s3.delete_object.assert_called_once_with("stale-result")
+
+
+def test_interrupted_bundle_produces_readable_zip_on_retry(job, monkeypatch):
+    row, queue, _, deliver = job
+    manifest = io.BytesIO(json.dumps({"files": ["processed/u/sample.mp3"]}).encode())
+    media = SimpleNamespace(iter_chunks=lambda: iter([b"audio data"]))
+    monkeypatch.setattr(worker.s3, "download_stream", Mock(side_effect=[TimeoutError(), manifest, media]))
+    archives = {}
+
+    def upload(user, name, stream, content_type, prefix):
+        key = f"{prefix}/{user}/{name}"
+        archives[key] = stream.read()
+        return key
+
+    monkeypatch.setattr(worker.s3, "upload_stream", upload)
+    task = {"type": "bundle", "file_url": "bundles/u/manifest.json"}
+    deliver(1, task)
+    assert row["status"] == "retrying"
+    assert not archives
+    deliver(2, task)
+    assert row["status"] == "done" and row["progress"] == 100
+    with zipfile.ZipFile(io.BytesIO(archives[row["output_key"]])) as archive:
+        assert archive.read("sample.mp3") == b"audio data"
+    queue.delete.assert_called_once_with("receipt-2")

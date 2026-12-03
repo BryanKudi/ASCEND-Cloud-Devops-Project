@@ -9,65 +9,150 @@ See `CONTEXT.md` for architecture and `PROJECT_TRACKER.md` for component status.
 
 ## 0. AWS credentials (do this first, every session)
 
-Auth uses static IAM keys (`aws configure`). Stale env vars from earlier
-browser logins shadow them, so clear them once per shell:
+Use AWS CLI v2.32.0 or newer and sign in with the account that should own this
+deployment. The profile name keeps this account separate from your other AWS
+profiles. Clear old credential environment variables first; they take
+precedence over the profile.
 
 ```bash
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CREDENTIAL_EXPIRATION
-aws sts get-caller-identity        # must succeed, no ExpiredToken
+aws login --profile ascend-new --region us-east-2
+export AWS_PROFILE=ascend-new
+export AWS_REGION=us-east-2
+aws sts get-caller-identity       # verify the account ID before provisioning
 ```
 
-If you ever see "No valid credential sources found" when running Terraform,
-bridge the creds into the shell first:
+`infra/init.py` gets the selected profile's temporary credentials with
+`aws configure export-credentials` and passes them to Terraform. There is no
+need to manually export credentials. If this is a different AWS account, use a
+separate Terraform workspace for it (see the next section) so the old
+account's state is not reused. For IAM Identity Center accounts, use
+`aws configure sso` and `aws sso login --profile ascend-new` instead of
+`aws login`.
+
+For direct Terraform commands from your shell, such as a read-only `plan`,
+bridge the logged-in profile credentials into environment variables first.
+This does not print the credentials:
 
 ```bash
-eval "$(aws configure export-credentials --format env)"
+eval "$(aws configure export-credentials --profile ascend-new --format env)"
+aws sts get-caller-identity
 ```
+
+Repeat this after logging in again or when the temporary credentials expire.
 
 ---
 
 ## 1. Provision infrastructure
 
-Supabase values are NOT Terraform outputs, so export them before applying:
+For a new AWS account, initialize a separate local Terraform workspace once.
+This leaves the existing account's `default` workspace and state intact:
 
 ```bash
-export TF_VAR_db_url="https://<your-ref>.supabase.co"
-export TF_VAR_db_service_key="<supabase key>"
-# optional: deploy the worker onto EC2 (else box boots without the worker)
-export TF_VAR_worker_repo_url="https://github.com/<owner>/ASCEND-Cloud-Devops-Project.git"
-export TF_VAR_worker_branch="backend_integration"
-
-./infra/init.sh
+terraform -chdir=infra init
+terraform -chdir=infra workspace new ascend-new
 ```
 
-`init.sh` runs `terraform apply` and writes AWS values into `backend/.env`.
+On later sessions, select that workspace after logging in:
 
-> ⚠️ `init.sh` APPENDS to `backend/.env`. Running it multiple times duplicates
-> keys and can leave stale (wrong-region) values. After re-running, verify:
->
-> ```bash
-> grep -oE '^[A-Z_]+=' backend/.env | sort | uniq -c   # every key should show count 1
-> grep -E '^AWS_REGION=|^SQS_QUEUE_URL=' backend/.env    # must be us-east-2
-> ```
->
-> If duplicated, delete the old lines (keep the last/us-east-2 set).
+```bash
+terraform -chdir=infra workspace select ascend-new
+```
+
+Run the Python provisioner from the repository root:
+
+```bash
+python3 infra/init.py
+```
+
+The script initializes Terraform, checks the selected AWS account, adopts
+known resources that exist but are missing from the workspace state, reconciles
+the EC2 worker's repository and branch, gathers Supabase values, then plans and
+applies changes. Review Terraform's plan and approve the apply when prompted.
+It then reconciles `backend/.env` in place and verifies the Supabase key. It
+does not append duplicate keys. For Supabase, the script uses existing values
+in `backend/.env` or prompts; you can also provide `TF_VAR_supabase_url` and
+`TF_VAR_supabase_secret_key` in the shell. The secret key must be the current
+`sb_secret_...` key from Supabase Dashboard → Settings → API Keys.
+
+The worker repository and branch are read from `infra/terraform.tfvars` unless
+overridden by `TF_VAR_worker_repo_url` or `TF_VAR_worker_branch`. The current
+file points to this repository's `main` branch. The EC2 worker clones the
+configured branch at boot, so changes must be pushed before the worker can
+deploy them.
+
+Other Python provisioner commands:
+
+```bash
+python3 infra/init.py env                   # update backend/.env from current Terraform outputs
+python3 infra/init.py destroy               # destroy resources in the selected workspace/account
+python3 infra/init.py destroy --keep-bucket # destroy everything except its S3 bucket
+```
 
 ---
 
-## 2. Finish backend/.env
+## 2. Review backend/.env
 
-Add the values `init.sh` can't provide:
+`infra/init.py` writes AWS region, queue URLs, bucket name, and the app IAM
+credentials from Terraform outputs. It prompts for `SUPABASE_URL`,
+`SUPABASE_SECRET_KEY`, and `SECRET_KEY` if they are missing. Create the Supabase
+secret key in Dashboard → Settings → API Keys; this is the server-only
+`sb_secret_...` key, not the publishable key. The script offers to generate a
+random app `SECRET_KEY`, which signs this project's own login tokens and is
+unrelated to Supabase. If switching AWS accounts, replace the old account's
+AWS values when prompted. It checks the Supabase key using the `apikey` header.
+Legacy `DB_URL` values can be migrated; the backend still reads
+`DB_SERVICE_KEY` as a temporary compatibility fallback, but the provisioner
+requires a current `sb_secret_...` key. Keep the old Supabase key active until
+the API and worker have switched to the new key, then retire it in Supabase.
 
+An already-running EC2 worker does not reload its SSM-backed environment when
+Terraform updates the parameter. Refresh it through Session Manager before
+retiring the old key:
+
+```bash
+aws ssm start-session \
+  --target "$(terraform -chdir=infra output -raw worker_instance_id)" \
+  --region us-east-2
 ```
-DB_URL=https://<your-ref>.supabase.co
-DB_SERVICE_KEY=<supabase key>
-SECRET_KEY=<random string — generate with: python3 -c "import secrets;print(secrets.token_hex(32))">
+
+In the session, run this as one block. Adjust `REGION` or `PREFIX` if the
+deployment uses values other than `us-east-2` or `ascend`:
+
+```bash
+sudo bash
+set -eu
+REGION=us-east-2
+PREFIX=/ascend
+param() {
+  aws ssm get-parameter --region "$REGION" --name "$PREFIX/$1" \
+    --with-decryption --query Parameter.Value --output text
+}
+{
+  printf 'AWS_REGION=%s\n' "$REGION"
+  printf 'SQS_QUEUE_URL=%s\n' "$(param queue_url)"
+  printf 'SQS_DLQ_URL=%s\n' "$(param dlq_url)"
+  printf 'S3_BUCKET_NAME=%s\n' "$(param bucket_name)"
+  SUPABASE_URL_VALUE="$(param db_url)"
+  SUPABASE_SECRET_KEY_VALUE="$(param db_service_key)"
+  printf 'SUPABASE_URL=%s\n' "$SUPABASE_URL_VALUE"
+  printf 'SUPABASE_SECRET_KEY=%s\n' "$SUPABASE_SECRET_KEY_VALUE"
+  printf 'DB_URL=%s\n' "$SUPABASE_URL_VALUE"
+  printf 'DB_SERVICE_KEY=%s\n' "$SUPABASE_SECRET_KEY_VALUE"
+} > /etc/ascend/worker.env
+chmod 600 /etc/ascend/worker.env
+systemctl restart ascend-worker
+exit
 ```
 
-Backend reads: `AWS_REGION`, `SQS_QUEUE_URL`, `S3_BUCKET_NAME`, `DB_URL`,
-`DB_SERVICE_KEY`, `SECRET_KEY`, plus the AWS keys.
+Backend reads those values from `backend/.env` at startup. Restart the API and
+worker after changing it.
 
 Also ensure the Supabase schema is applied (`backend/db/schema.sql` → `jobs`, `users`).
+
+For saved website recipes, apply `backend/db/migrations/2026-11-15_recipes.sql`
+to the same Supabase database. This adds the per-user `recipes` table; it does
+not change AWS resources or require a Terraform apply.
 
 ---
 
@@ -124,7 +209,7 @@ ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p
 ```
 
 Needs `jq` and a real `sample.mp4`. Implemented types: `video_quality`, `trim`,
-`image_resize`, `deblur`, `format_converter`, `extract_audio`. The API rejects
+`image_resize`, `format_converter`, `extract_audio`. The API rejects
 `transcode` and `transcribe` with a 400 until the worker supports them.
 
 ---
@@ -134,8 +219,9 @@ Needs `jq` and a real `sample.mp4`. Implemented types: `video_quality`, `trim`,
 - **Job stuck at `pending`** → nothing is consuming the queue. Check the message
   is queued: `aws sqs get-queue-attributes --queue-url <url> --region us-east-2
   --attribute-names ApproximateNumberOfMessages`. If a message sits there, the
-  worker isn't running or points at the wrong queue/region (see the `.env`
-  duplicate-key check in step 1).
+  worker isn't running or points at the wrong queue/region. Run
+  `python3 infra/init.py env` from the repo root to reconcile `.env` with the
+  currently selected Terraform workspace.
 - **401/403 on any /tasks or /upload call** → missing/expired `Bearer` token.
 - **register errors** → Supabase schema/creds wrong.
 - **EC2 worker won't connect via SSM** → give it ~3 min after boot; if the
@@ -147,21 +233,32 @@ Needs `jq` and a real `sample.mp4`. Implemented types: `video_quality`, `trim`,
 ## 6. Tear down
 
 ```bash
-cd infra
-eval "$(aws configure export-credentials --format env)"
-terraform destroy            # or: ./infra/init.sh destroy
-./init.sh destroy --keep-bucket          # everything except the S3 bucket (and its files)
+python3 infra/init.py destroy               # from the repo root
+python3 infra/init.py destroy --keep-bucket # keep the S3 bucket and its files
 ```
+
+Log in to the same AWS profile and select the workspace that owns the resources
+before destroying them. The Python script handles credential bridging,
+Terraform initialization, and cleanup of extra IAM access keys.
 
 Confirm it's fully gone:
 
 ```bash
-terraform state list                                   # empty
+terraform -chdir=infra state list                      # empty in the selected workspace
 aws s3 ls | grep ascend || echo "no buckets"
 aws sqs list-queues --region us-east-2 --query QueueUrls --output text | grep ascend || echo "no queues"
 ```
 
 `terraform destroy` also prints `Destroy complete! Resources: N destroyed.`
+
+## Batch results
+
+Apply `backend/db/migrations/2026-11-20_job_batches.sql` to the API's Supabase
+project before running the batch-aware frontend/API. This adds `jobs.batch_id`
+and `jobs.batch_name`; no EC2 worker or Terraform change is required.
+A recipe run is submitted through `POST /task-batches` and appears once in the
+sidebar. Open it to view all outputs and live completion counts. Refreshing the
+page preserves the selected batch via its URL fragment.
 
 ### Worker retry tracking
 

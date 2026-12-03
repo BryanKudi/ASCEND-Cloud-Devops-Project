@@ -1,5 +1,32 @@
 # React + TypeScript + Vite
 
+## Run the local workflow demo
+
+Workflow recipes can be demonstrated without the backend, AWS, or Supabase.
+From this directory:
+
+```bash
+npm install
+VITE_DEMO_MODE=true npm run dev
+```
+
+Open the URL printed by Vite. The app opens directly to **Workflow recipes**.
+Create or customize a recipe, select image or video files, and click **Simulate
+recipe**. ASCEND simulates the queue steps and example outputs in the browser.
+Recipes are stored in local browser storage; no file contents leave the browser.
+
+For the cloud-backed workflow, start the FastAPI backend with its existing
+AWS/Supabase configuration, apply `backend/db/migrations/2026-11-15_recipes.sql`
+to Supabase, and run `npm run dev` without `VITE_DEMO_MODE=true`. Recipes are
+saved per user. Running one uploads each selected file once, then submits each
+compatible step through the existing `/tasks` API and SQS queue. Each step
+creates a separate output from the original file; the current system does not
+chain one step's output into the next step.
+For a deployed frontend, set backend `CORS_ORIGINS` to the frontend site's
+origin; the local default is `http://localhost:5173`.
+
+---
+
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
 Currently, two official plugins are available:
@@ -71,3 +98,11 @@ export default defineConfig([
   },
 ])
 ```
+
+Recipe runs are saved as batches. Each run appears once in Recent jobs and
+opens a results page with aggregate status, previews, and downloads for all
+operations. Apply `backend/db/migrations/2026-11-20_job_batches.sql` before
+using this version. The frontend uploads sources, then calls `POST /task-batches`
+to save the full membership before queueing operations. Individual jobs and
+worker messages retain their existing format. Existing ungrouped jobs remain
+individual entries unless explicitly assigned to a batch.

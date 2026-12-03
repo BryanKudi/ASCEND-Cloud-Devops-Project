@@ -357,28 +357,57 @@ def reconcile_worker_deploy() -> None:
 
 
 def export_supabase_tfvars() -> None:
-    """db_url/db_service_key (iam.tf's SSM parameters) have no usable default
-    — apply fails with a validation error if they're blank. They're marked
-    `sensitive` in variables.tf, so unlike worker_repo_url/branch we export
-    them as TF_VAR_* env vars instead of writing them into terraform.tfvars
-    (which would put secrets in a plaintext file)."""
-    for tf_key, env_key in (("db_url", "DB_URL"), ("db_service_key", "DB_SERVICE_KEY")):
+    """Pass Supabase settings to Terraform without writing secrets to tfvars.
+
+    The old DB_URL name is accepted as a URL migration alias, but the API key
+    must use Supabase's current sb_secret_ format.
+    """
+    for tf_key, env_key in (
+        ("supabase_url", "SUPABASE_URL"),
+        ("supabase_secret_key", "SUPABASE_SECRET_KEY"),
+    ):
         tf_var = f"TF_VAR_{tf_key}"
         if os.environ.get(tf_var):
+            if env_key == "SUPABASE_SECRET_KEY" and not os.environ[tf_var].startswith(
+                "sb_secret_"
+            ):
+                err("TF_VAR_supabase_secret_key must be a Supabase sb_secret_ key.")
+                sys.exit(1)
+            set_env(env_key, os.environ[tf_var])
             continue  # already provided by the caller's shell
 
         value = get_env(env_key)  # reuse whatever's already in backend/.env
+        if not value and env_key == "SUPABASE_URL":
+            value = get_env("DB_URL")  # legacy URL name is safe to migrate
+        if (
+            not value
+            and env_key == "SUPABASE_SECRET_KEY"
+            and (legacy_key := get_env("DB_SERVICE_KEY"))
+            and legacy_key.startswith("sb_secret_")
+        ):
+            value = legacy_key  # accept a new key stored under the old env name
         if not value:
+            if env_key == "SUPABASE_SECRET_KEY" and get_env("DB_SERVICE_KEY"):
+                print(
+                    "  DB_SERVICE_KEY contains a legacy key. Create a new sb_secret_ key "
+                    "in Supabase Dashboard > Settings > API Keys."
+                )
             print(
                 f"  {env_key} is required (stored as a SecureString in SSM for the worker)."
             )
             value = prompt(f"    Enter {env_key}: ")
+        if env_key == "SUPABASE_SECRET_KEY" and value and not value.startswith(
+            "sb_secret_"
+        ):
+            err("SUPABASE_SECRET_KEY must be a Supabase sb_secret_ key.")
+            sys.exit(1)
         if not value:
             err(
                 f"{env_key} must be set — Terraform will fail creating the SSM parameter without it."
             )
             sys.exit(1)
         os.environ[tf_var] = value
+        set_env(env_key, value)
 
 
 def infra_up_to_date() -> bool:
@@ -477,6 +506,21 @@ def reconcile_env_key(key: str, kind: str, new: str = "") -> None:
                 set_env(key, cur)
                 log(f"{key}: kept")
         else:
+            if new and cur == new:
+                set_env(key, cur)
+                log(f"{key}: unchanged ({display(key, cur)})")
+                return
+            if new:
+                print(f"  {key}")
+                print(f"    current : {display(key, cur)}")
+                print(f"    configured: {display(key, new)}")
+                if prompt("    Replace with the configured value? [y/N] ").lower() == "y":
+                    set_env(key, new)
+                    log(f"{key}: replaced")
+                else:
+                    set_env(key, cur)
+                    log(f"{key}: kept")
+                return
             print(f"  {key} currently = {display(key, cur)}")
             if prompt("    Keep it? [Y/n] ").lower() == "n":
                 nv = prompt(f"    Enter new {key}: ")
@@ -485,6 +529,26 @@ def reconcile_env_key(key: str, kind: str, new: str = "") -> None:
             else:
                 set_env(key, cur)
                 log(f"{key}: kept")
+        return
+
+    if kind == "manual" and new:
+        set_env(key, new)
+        log(f"{key}: set from configured Supabase value")
+        return
+
+    # Migrate existing local values to the current environment names when it
+    # is the same modern key. Never promote a legacy service_role JWT silently.
+    if key == "SUPABASE_URL":
+        legacy_value = get_env("DB_URL")
+    elif key == "SUPABASE_SECRET_KEY":
+        legacy_value = get_env("DB_SERVICE_KEY") or ""
+        if not legacy_value.startswith("sb_secret_"):
+            legacy_value = ""
+    else:
+        legacy_value = ""
+    if legacy_value:
+        set_env(key, legacy_value)
+        log(f"{key}: migrated from the legacy environment variable name")
         return
 
     # Not present yet.
@@ -522,8 +586,14 @@ def populate_env() -> None:
     )
 
     # Supplied by you (not in terraform). Prompted if missing.
-    reconcile_env_key("DB_URL", "manual")
-    reconcile_env_key("DB_SERVICE_KEY", "manual")
+    reconcile_env_key(
+        "SUPABASE_URL", "manual", os.environ.get("TF_VAR_supabase_url", "")
+    )
+    reconcile_env_key(
+        "SUPABASE_SECRET_KEY",
+        "manual",
+        os.environ.get("TF_VAR_supabase_secret_key", ""),
+    )
     reconcile_env_key("SECRET_KEY", "manual")
 
     verify_supabase_credentials()
@@ -532,38 +602,38 @@ def populate_env() -> None:
 
 
 # --- 4b. Verify Supabase credentials -------------------------------------------
-# DB_URL/DB_SERVICE_KEY are supplied by hand (not from terraform), so a typo or
-# stale key wouldn't surface until the backend/worker try to talk to Supabase
-# at runtime. Hit the REST root with the key to confirm it's present and
-# actually accepted before declaring infra "ready".
+# Supabase URL/key values are supplied by hand. Verify the current secret key
+# through the API key header because opaque sb_secret_ values are not JWTs.
 
 
 def verify_supabase_credentials() -> None:
-    url = get_env("DB_URL")
-    key = get_env("DB_SERVICE_KEY")
+    url = get_env("SUPABASE_URL")
+    key = get_env("SUPABASE_SECRET_KEY")
 
     if not url or not key:
         err(
-            "Supabase credentials incomplete: DB_URL and/or DB_SERVICE_KEY are not set in backend/.env."
+            "Supabase credentials incomplete: SUPABASE_URL and/or SUPABASE_SECRET_KEY are not set in backend/.env."
         )
         sys.exit(1)
 
+    if not key.startswith("sb_secret_"):
+        err("SUPABASE_SECRET_KEY must be a current Supabase sb_secret_ key.")
+        sys.exit(1)
+
     endpoint = f"{url.rstrip('/')}/rest/v1/"
-    req = urllib.request.Request(
-        endpoint, headers={"apikey": key, "Authorization": f"Bearer {key}"}
-    )
+    req = urllib.request.Request(endpoint, headers={"apikey": key})
     try:
         urllib.request.urlopen(req, timeout=10)
-        log("Supabase credentials verified (DB_URL/DB_SERVICE_KEY accepted).")
+        log("Supabase credentials verified (SUPABASE_URL/SUPABASE_SECRET_KEY accepted).")
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             err(
-                f"Supabase rejected DB_SERVICE_KEY ({e.code} {e.reason}) — check the key in backend/.env."
+                f"Supabase rejected SUPABASE_SECRET_KEY ({e.code} {e.reason}) — check the key in backend/.env."
             )
             sys.exit(1)
         # Any other HTTP status (e.g. 404 on the REST root) still means the
         # request reached Supabase with an accepted key.
-        log("Supabase credentials verified (DB_URL/DB_SERVICE_KEY accepted).")
+        log("Supabase credentials verified (SUPABASE_URL/SUPABASE_SECRET_KEY accepted).")
     except urllib.error.URLError as e:
         err(f"Could not reach Supabase at {url}: {e.reason}")
         sys.exit(1)

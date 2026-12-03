@@ -38,11 +38,6 @@ class ImageResizeJob(BaseModel):
     height: int
 
 
-class DeblurJob(BaseModel):
-    type: Literal["deblur"]
-    file_url: str
-
-
 class FormatConverterJob(BaseModel):
     type: Literal["format_converter"]
     file_url: str
@@ -84,10 +79,30 @@ JobRequest = Annotated[
     | ExtractAudioJob
     | VideoQualityJob
     | ImageResizeJob
-    | DeblurJob
     | FormatConverterJob
     | TranscribeJob,
     Field(discriminator="type"),
 ]
 
 job_adapter = TypeAdapter(JobRequest)
+
+
+class BundleJob(BaseModel):
+    type: Literal["bundle"]
+    file_url: str
+
+
+# Everything the worker may receive from the queue: user jobs plus internal ones.
+WorkerJob = Annotated[
+    TranscodeJob
+    | TrimJob
+    | ExtractAudioJob
+    | VideoQualityJob
+    | ImageResizeJob
+    | FormatConverterJob
+    | TranscribeJob
+    | BundleJob,
+    Field(discriminator="type"),
+]
+
+worker_job_adapter = TypeAdapter(WorkerJob)
